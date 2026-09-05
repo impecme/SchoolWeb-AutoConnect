@@ -1,0 +1,20 @@
+{
+  "portal_base_url": "http://172.16.54.18/eportal/",
+  "login_url": "",
+  "probe_url": "http://www.msftconnecttest.com/connecttest.txt",
+  "probe_expected_body": "Microsoft Connect Test",
+  "service": "auto",
+  "username": "",
+  "password_encrypt": "auto",
+  "mac": "",
+  "query_string": "",
+  "username_prefix": "",
+  "operator_user_id": "",
+  "operator_password": "",
+  "check_interval_seconds": 60,
+  "startup_delay_seconds": 20,
+  "retry_delay_seconds": 10,
+  "max_retries": 3,
+  "timeout_seconds": 8,
+  "log_path": ""
+}
