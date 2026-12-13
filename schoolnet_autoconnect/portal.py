@@ -26,6 +26,7 @@ from urllib.request import (
 from . import __version__
 from .config import DEFAULT_BACKUP_PROBE_URL, DEFAULT_CONFIG, HBUT_SSIDS, http_origin
 from .link import CampusLink, bound_handlers, current_ssid, select_campus_link
+from .services import known_service, service_code, service_label
 
 
 _SCHOOL_ENTRY = "http://1.1.1.1/"
@@ -649,7 +650,7 @@ class EPortalClient:
         if any(_bool_setting(metadata.get(k)) is True for k in ("validCodeRequired", "isNeedValidCode")):
             raise ManualLoginRequired("门户要求输入验证码")
         service = self._select_service(inputs, metadata)
-        log_service = service if service in {"DX", "LT", "YD", "default", "校园网", "电信", "移动", "联通"} else "其他已匹配的服务"
+        log_service = service_code(service) if known_service(service) else "其他已匹配的服务"
         self.logger.info("认证选择的服务：%s", log_service)
 
         password, encrypted = self._password_settings(inputs, login_url, html, metadata)
@@ -678,25 +679,47 @@ class EPortalClient:
         return body.encode("ascii")
 
     def _select_service(self, inputs: Mapping[str, str], metadata: Mapping[str, Any]) -> str:
-        configured = str(self.config.get("service") or "auto").strip()
-        automatic = configured.casefold() == "auto"
+        configured = service_code(str(self.config.get("service") or "auto"))
+        automatic = configured == "auto"
         hidden = self._field(inputs, "net_access_type", "netAccessType").strip()
         services = metadata.get("service")
-        options = [item for item in services.values()
-                   if isinstance(item, dict) and item.get("serviceName")] if isinstance(services, dict) else []
-        wanted = hidden if automatic else configured
-        for item in options:
-            internal = str(item["serviceName"])
-            if wanted and wanted.casefold() in (internal.casefold(), str(item.get("serviceShowName", "")).casefold()):
-                return internal
-        if automatic:
-            for item in options:
-                if _bool_setting(item.get("serviceDefault")):
-                    return str(item["serviceName"])
-        if options:
-            raise ManualLoginRequired("门户未提供配置的运营商服务，请检查服务选择")
-        if hidden and hidden.casefold() != "auto" and (automatic or hidden == configured):
-            return hidden
+        rows = services.values() if isinstance(services, dict) else services if isinstance(services, list) else ()
+        wanted = service_code(hidden) if automatic else configured
+        matches, defaults, conflicts = set(), set(), set()
+        available = False
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            internal = item.get("serviceName")
+            if not isinstance(internal, str) or not internal.strip():
+                continue
+            available = True
+            internal = internal.strip()
+            display = item.get("serviceShowName")
+            display = display.strip() if isinstance(display, str) else ""
+            code, label = service_code(internal), service_code(display)
+            if known_service(code) and known_service(label) and code != label:
+                conflicts.add(internal)
+            if wanted and wanted.casefold() in (code.casefold(), label.casefold()):
+                matches.add(internal)
+            if _bool_setting(item.get("serviceDefault")):
+                defaults.add(internal)
+
+        # Use the live internal value, never try a second operator on failure.
+        if not matches and automatic:
+            matches = defaults
+        if len(matches) > 1 or matches & conflicts:
+            raise ManualLoginRequired("门户服务名称或代码存在冲突，请在登录页确认上网线路")
+        if matches:
+            return matches.pop()
+        if available:
+            if automatic:
+                raise ManualLoginRequired("门户未指定默认服务，请选择上网线路")
+            raise ManualLoginRequired(f"门户未提供所选服务{service_label(configured)}，请检查上网线路")
+        # Older portals sometimes expose only the preselected form field.
+        if not services and hidden and service_code(hidden) != "auto":
+            if automatic or service_code(hidden).casefold() == configured.casefold():
+                return hidden
         raise PortalError("门户服务列表暂不可用")
 
     @staticmethod

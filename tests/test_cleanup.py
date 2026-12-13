@@ -47,7 +47,7 @@ class RetentionTests(unittest.TestCase):
         script = windows._startup_script_content(self.config, legacy[-1] / bundle.EXECUTABLE_NAME)
         script = script.replace("shell.Run ", "WScript.Quit shell.Run(").replace(", 0, False", ", 0, True)")
         (legacy[-1] / "watch.vbs").write_bytes(script.encode("utf-16"))
-        unrelated = [self.root / name for name in ("source", "build", "release", "0.1.0", "0.2.7",
+        unrelated = [self.root / name for name in ("source", "build", "release", "0.1.0", "99.0.0",
                                                    ".install-temp", ".previous-0.2.5-bad")]
         for path in unrelated:
             path.mkdir()

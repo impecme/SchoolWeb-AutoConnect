@@ -17,6 +17,7 @@ from .config import default_config_path, get_password, load_config, save_config
 from .dpapi import protect
 from .events import NetworkEvents
 from .portal import AUTH_VERIFIED_MESSAGE, EPortalClient, LoginState, NetworkState, PortalError
+from .services import SERVICES, known_service, service_code, service_label
 from .tray import TrayIcon
 from .windows import (SingleInstance, StopSignal, acknowledge_monitor_start, install_and_start,
                       notify_manual_login, uninstall_task)
@@ -42,7 +43,9 @@ def _parser() -> argparse.ArgumentParser:
         help="配置文件路径（默认保存在当前 Windows 用户的 LocalAppData）",
     )
     parser.add_argument("--verbose", action="store_true", help="输出更详细的日志")
-    parser.add_argument("--service", help="安装时仅更新服务选择，例如 DX（电信）")
+    service = parser.add_mutually_exclusive_group()
+    service.add_argument("--service", help="安装时指定移动、电信、联通、校园网、auto 或门户服务值")
+    service.add_argument("--choose-service", action="store_true", help="安装时选择线路，沿用已保存的账号和密码")
     parser.add_argument(
         "command",
         nargs="?",
@@ -98,11 +101,37 @@ def _load_or_exit(path: Path) -> Dict[str, Any]:
         raise RuntimeError("读取配置失败: {}".format(error)) from error
 
 
+def _choose_service(current: Optional[str] = None) -> Optional[str]:
+    print("请选择账号已开通的上网线路")
+    if current is not None:
+        print("当前设置为" + service_label(current))
+    for number, row in enumerate(SERVICES, 1):
+        print(f"  {number}. {service_label(row[0])}")
+    print("  0. 自动（使用网页预选或默认服务）")
+    print("  5. 其他门户的自定义服务")
+    prompt = "输入编号、名称或代码，回车" + ("取消切换" if current is not None else "选择自动") + "："
+    while True:
+        value = input(prompt).strip()
+        if not value:
+            return None if current is not None else "auto"
+        if value == "0" or service_code(value) == "auto":
+            return "auto"
+        if value in ("1", "2", "3", "4"):
+            return SERVICES[int(value) - 1][0]
+        if known_service(value):
+            return service_code(value)
+        if value == "5":
+            custom = input("请输入登录页显示的服务名或内部值：").strip()
+            if custom:
+                return custom
+        print("未识别该线路，请重新选择。其他服务请先输入 5。")
+
+
 def _setup(path: Path) -> int:
     print("校园网自动连接配置（密码不会以明文写入配置文件）")
     portal = input("门户地址 [http://172.16.54.18/eportal/]: ").strip()
     portal = portal or "http://172.16.54.18/eportal/"
-    service = input("服务显示名或内部值（电信可填 DX）[自动读取登录页]: ").strip() or "auto"
+    service = _choose_service()
     username = input("校园网账号: ").strip()
     if not username:
         print("账号不能为空", file=sys.stderr)
@@ -420,12 +449,15 @@ def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
     path = args.config.expanduser().resolve()
-    if args.service is not None and args.command != "install":
-        print("--service 仅用于 install", file=sys.stderr)
+    if (args.service is not None or args.choose_service) and args.command != "install":
+        print("--service 和 --choose-service 仅用于 install", file=sys.stderr)
         return 2
     if args.command == "setup":
         try:
             return _setup(path)
+        except (EOFError, KeyboardInterrupt):
+            print("已取消配置")
+            return 2
         except (OSError, RuntimeError, ValueError) as error:
             print("配置失败: {}".format(error), file=sys.stderr)
             return 1
@@ -440,11 +472,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             config = _load_or_exit(path)
             if not config.get("username") or not get_password(config):
                 raise ValueError("缺少账号或密码，请先运行 setup")
-            install_mode = install_and_start(path, args.service)
+            service = args.service
+            if args.choose_service:
+                try:
+                    service = _choose_service(config.get("service") or "auto")
+                except (KeyboardInterrupt, EOFError):
+                    service = None
+                if service is None:
+                    print("已取消切换，原配置保持不变。")
+                    return 0
+            elif service is not None:
+                service = service_code(service)
+                if not service:
+                    raise ValueError("服务名不能为空")
+            install_mode = install_and_start(path, service)
         except (OSError, RuntimeError, ValueError) as error:
             print("安装开机任务失败: {}".format(error), file=sys.stderr)
             return 1
         print("后台监控已启动，已安装自动连接: {}".format(install_mode))
+        print("上网线路为" + service_label(service or config.get("service") or "auto"))
+        if service is not None:
+            print("已联网时不会强制下线，下次需要登录时使用新线路。")
         return 0
     if args.command == "uninstall":
         try:

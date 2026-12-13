@@ -10,7 +10,7 @@
 
 ## 下载与安装
 
-完整解压 Windows ZIP，然后双击 **`install_one_click.cmd`**。`SchoolWebAutoConnect.exe` 会从同一目录读取运行库 `_internal` 和清单 `runtime-manifest.json`。首次安装时填写自己的校园网账号、密码及服务，电信用户可填写 `DX`。升级会沿用本机配置，安装成功后可以移动或删除解压目录。已发布版本可从 [GitHub Releases](https://github.com/impecme/SchoolWeb-AutoConnect/releases/latest) 下载。
+完整解压 Windows ZIP，然后双击 **`install_one_click.cmd`**。`SchoolWebAutoConnect.exe` 会从同一目录读取运行库 `_internal` 和清单 `runtime-manifest.json`。首次安装时选择已开通的线路，填写与网页登录时相同的账号和密码。升级会沿用本机配置，安装成功后可以移动或删除解压目录。已发布版本可从 [GitHub Releases](https://github.com/impecme/SchoolWeb-AutoConnect/releases/latest) 下载。
 
 发布包没有数字签名，Windows 首次运行时可能显示安全提醒。请只从本仓库 Release 下载，并使用同页提供的 SHA-256 文件校验完整性。
 
@@ -18,9 +18,26 @@
 
 ## 使用
 
+### 选择和切换上网线路
+
+首次安装时，湖北工业大学用户可在“门户地址”处按回车，然后按下表输入编号。也可以输入中文名称或服务代码。
+
+| 编号 | 线路 | 学校门户服务代码 |
+|---|---|---|
+| 1 | 移动 | `YD` |
+| 2 | 电信 | `DX` |
+| 3 | 联通 | `LT` |
+| 4 | 校园网 | `default` |
+
+**已经安装的用户**可以双击 v0.2.7 解压目录中的 **`switch_service_one_click.cmd`**，选择新线路。程序会保留账号、密码和其他配置，重新加载监控。直接按回车可以取消。当前已联网时不会强制下线，新线路在下次认证时生效。需要同时更换账号时请用 `configure_one_click.cmd` 重新配置，再运行安装脚本。
+
+首次安装时按回车或输入 `0` 代表自动使用登录页预选或默认服务。学校门户目前的默认服务是校园网。自动模式无法从账号判断绑定的运营商，运营商用户请明确选择 1、2 或 3。程序只向门户提交选中的服务，找不到该服务或选项冲突时不会轮流试登。输入 `5` 可指定其他门户的自定义服务。
+
+也可在解压目录运行 `.\SchoolWebAutoConnect.exe install --choose-service` 打开菜单，或用 `.\SchoolWebAutoConnect.exe install --service LT` 直接选择联通。参数可换为表中的任一代码、中文名或 `auto`。
+
 ### 托盘状态与手动重连
 
-v0.2.6 启动监控后，Windows 通知区域会显示一个带三格信号的图标。悬停查看当前状态，右键打开菜单。如果图标被折叠，可以点任务栏右下角的向上箭头。
+启动监控后，Windows 通知区域会显示一个带三格信号的图标。悬停查看当前状态，右键打开菜单。如果图标被折叠，可以点任务栏右下角的向上箭头。
 
 - 绿色表示已联网，蓝色表示检查或登录中，橙色表示等待联网确认，灰色表示等待接入或已暂停。紫色提示需要人工处理，红色提示检查或认证遇到问题。
 - **立即重连** 会唤醒现有监控并重新检查。已在线时维持当前连接，发现校园网登录页时按需认证。门户要求验证码或账号处理时，点击此项可重新打开登录页。
@@ -38,7 +55,7 @@ python autoconnect.py login
 python autoconnect.py install
 ```
 
-`setup` 把配置保存到当前 Windows 用户的 `%LOCALAPPDATA%\SchoolWebAutoConnect\config.json`，密码由 Windows DPAPI 加密。打包版执行 `install` 时将程序复制到 `%LOCALAPPDATA%\SchoolWebAutoConnect\app\<版本>\SchoolWebAutoConnect.exe`，启动新版监控后注册任务计划或当前用户的“启动”文件夹入口。已有配置可以直接用于升级。要只修改电信服务并立即切换监控，可在解压目录运行 `.\SchoolWebAutoConnect.exe install --service DX`。
+`setup` 把配置保存到当前 Windows 用户的 `%LOCALAPPDATA%\SchoolWebAutoConnect\config.json`，密码由 Windows DPAPI 加密。打包版执行 `install` 时将程序复制到 `%LOCALAPPDATA%\SchoolWebAutoConnect\app\<版本>\SchoolWebAutoConnect.exe`，启动新版监控后注册任务计划或当前用户的“启动”文件夹入口。已有配置可以直接用于升级。
 
 新版监控启动并成功注册开机入口后，安装器会在本机 `app` 目录保留当前版和最近一个可验证的旧版，便于回滚。更早且通过校验的安装目录会移入 Windows 回收站。正在使用、包含额外文件或无法确认来源的目录会跳过，配置和日志保留在原位置。
 
@@ -63,7 +80,7 @@ python autoconnect.py uninstall   # 删除程序和开机入口，保留配置�
 - 设置如 `["iHBUT", "校园网"]` 的列表可指定允许的无线网，名称区分大小写和空格。空列表 `[]` 可关闭名称筛选。编辑本机配置后重新运行一键安装以加载设置。
 - 接入列表以外的无线网时，监控暂停探测和登录。Windows 无法提供当前 Wi-Fi 名称时，程序会显示提示并等待重试。若持续遇到此提示，可检查 Windows 的位置权限。[微软关于 Wi-Fi 接口权限的说明](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes)
 
-`config.example.json` 是不含账号密码的模板。`service: "auto"` 会读取门户的 `pageInfo`，自动把显示名“校园网”映射为内部服务值 `default`；若需要其他运营商，也可以填写登录页显示名或内部值。如果自动识别不到未登录页面，可以把未登录时浏览器地址栏中的完整地址填入 `login_url`。
+`config.example.json` 是不含账号密码的模板。`service` 可填写 `YD`、`DX`、`LT`、`default`、`auto` 或用户所在门户的服务名。程序会读取 `pageInfo`，匹配后使用门户实际返回的内部值。菜单编号仅用于交互选择。如果自动识别不到未登录页面，可以把未登录时浏览器地址栏中的完整地址填入 `login_url`。
 
 `password_encrypt` 支持：
 
