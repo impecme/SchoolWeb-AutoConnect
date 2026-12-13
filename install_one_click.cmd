@@ -11,6 +11,11 @@ if not exist "%APP%" (
     pause
     exit /b 1
 )
+if not exist "%~dp0_internal\python313.dll" (
+    echo 缺少运行库，请先完整解压 ZIP，再从解压目录运行此脚本。
+    pause
+    exit /b 1
+)
 
 if not exist "%CONFIG%" (
     echo 首次运行，请填写校园网信息。
@@ -22,25 +27,8 @@ if not exist "%CONFIG%" (
     )
 )
 
-echo 正在验证校园网登录...
-"%APP%" login
-if errorlevel 1 (
-    echo 首次登录验证失败，请重新填写配置后再验证一次。
-    "%APP%" setup
-    if errorlevel 1 (
-        echo 重新配置失败。
-        pause
-        exit /b 1
-    )
-    echo 正在重新验证校园网登录...
-    "%APP%" login
-    if errorlevel 1 (
-        echo 登录验证仍未通过，请检查校园网连接、账号和密码。
-        pause
-        exit /b 1
-    )
-)
-
+rem install validates the saved credentials locally and starts the monitor.
+rem Captive portals and temporary network errors are handled by watch.
 echo 正在安装开机自动连接...
 "%APP%" install
 if errorlevel 1 (
@@ -50,6 +38,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo 安装完成。以后登录 Windows 后会自动连接校园网。
+echo 安装完成。监控已在后台运行，以后登录 Windows 时会自动启动。
 pause
 exit /b 0

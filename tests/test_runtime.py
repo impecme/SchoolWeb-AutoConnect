@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from schoolnet_autoconnect.cli import configure_logging, main, run_watch
 from schoolnet_autoconnect.config import save_config
-from schoolnet_autoconnect.portal import ProbeResult
+from schoolnet_autoconnect.portal import NetworkState, ProbeResult
 from schoolnet_autoconnect.windows import SingleInstance, StopSignal
 
 
@@ -29,7 +29,7 @@ class _SequenceClient:
 
 class RuntimeTests(unittest.TestCase):
     def test_watch_recovers_with_backoff_and_resets_after_success(self):
-        online = ProbeResult(True, 200, "http://probe.test")
+        online = ProbeResult(NetworkState.ONLINE, 200)
         client = _SequenceClient(
             [OSError("first"), OSError("second"), online, OSError("third"), online]
         )

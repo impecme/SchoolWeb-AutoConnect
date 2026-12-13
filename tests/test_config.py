@@ -7,14 +7,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from schoolnet_autoconnect.cli import main
-from schoolnet_autoconnect.config import load_config
+from schoolnet_autoconnect.config import load_config, merged_config, validate_config
 
 
 class ConfigTests(unittest.TestCase):
+    def test_wifi_names_are_optional_and_limited_by_utf8_octets(self):
+        for names in (None, [], ["iHBUT", "I HBUT"], ["校园", "a" * 32]):
+            validate_config(merged_config({"campus_ssids": names}))
+        for names in ("foo", 1, [None], ["  "], ["a\0b"], ["中" * 11]):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "campus_ssids"):
+                validate_config(merged_config({"campus_ssids": names}))
+
     def test_load_rejects_invalid_urls_and_runtime_ranges(self):
         cases = [
             ({"portal_base_url": "ftp://172.16.54.18/eportal/"}, "portal_base_url"),
             ({"probe_url": "not-a-url"}, "probe_url"),
+            ({"portal_base_url": "http://name:pass@portal.test/eportal/"}, "portal_base_url"),
+            ({"login_url": "http://172.16.54.18:99999/index.jsp"}, "login_url"),
             ({"check_interval_seconds": "every minute"}, "check_interval_seconds"),
             ({"check_interval_seconds": 5}, "check_interval_seconds"),
             ({"startup_delay_seconds": 601}, "startup_delay_seconds"),

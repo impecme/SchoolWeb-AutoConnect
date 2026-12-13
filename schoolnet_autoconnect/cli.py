@@ -1,22 +1,30 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import getpass
 import logging
 import sys
 import time
+import traceback
+from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from . import __version__
 from .config import default_config_path, get_password, load_config, save_config
 from .dpapi import protect
-from .portal import EPortalClient, PortalError
-from .windows import SingleInstance, StopSignal, install_task, uninstall_task
+from .events import NetworkEvents
+from .portal import AUTH_VERIFIED_MESSAGE, EPortalClient, LoginState, NetworkState, PortalError
+from .tray import TrayIcon
+from .windows import (SingleInstance, StopSignal, acknowledge_monitor_start, install_and_start,
+                      notify_manual_login, uninstall_task)
 
 
 WATCH_ERROR_INITIAL_DELAY_SECONDS = 10
 WATCH_ERROR_MAX_DELAY_SECONDS = 300
+CONFIRMATION_TIMEOUT_SECONDS = 30
 
 
 def _command_hint(command: str) -> str:
@@ -34,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
         help="配置文件路径（默认保存在当前 Windows 用户的 LocalAppData）",
     )
     parser.add_argument("--verbose", action="store_true", help="输出更详细的日志")
+    parser.add_argument("--service", help="安装时仅更新服务选择，例如 DX（电信）")
     parser.add_argument(
         "command",
         nargs="?",
@@ -43,9 +52,18 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _log_file(config: Dict[str, Any]) -> Path:
+    path = str(config.get("log_path") or "").strip()
+    if path:
+        return Path(path).expanduser().resolve()
+    return default_config_path().with_name("schoolnet_autoconnect.log")
+
+
 def configure_logging(config: Dict[str, Any], verbose: bool) -> logging.Logger:
     logger = logging.getLogger("schoolnet_autoconnect")
-    logger.handlers.clear()
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
@@ -57,10 +75,7 @@ def configure_logging(config: Dict[str, Any], verbose: bool) -> logging.Logger:
         console.setLevel(logging.DEBUG if verbose else logging.INFO)
         logger.addHandler(console)
 
-    log_path = str(config.get("log_path") or "").strip()
-    if not log_path:
-        log_path = str(default_config_path().with_name("schoolnet_autoconnect.log"))
-    file_path = Path(log_path).expanduser()
+    file_path = _log_file(config)
     file_path.parent.mkdir(parents=True, exist_ok=True)
     file_handler = RotatingFileHandler(
         file_path,
@@ -87,7 +102,7 @@ def _setup(path: Path) -> int:
     print("校园网自动连接配置（密码不会以明文写入配置文件）")
     portal = input("门户地址 [http://172.16.54.18/eportal/]: ").strip()
     portal = portal or "http://172.16.54.18/eportal/"
-    service = input("服务显示名或内部值 [自动读取登录页]: ").strip() or "auto"
+    service = input("服务显示名或内部值（电信可填 DX）[自动读取登录页]: ").strip() or "auto"
     username = input("校园网账号: ").strip()
     if not username:
         print("账号不能为空", file=sys.stderr)
@@ -115,10 +130,7 @@ def _check(config: Dict[str, Any], logger: logging.Logger) -> int:
     if status.online:
         print("在线")
         return 0
-    detail = status.error or "门户认证未通过"
-    print("未在线: {}".format(detail))
-    if status.url:
-        print("探测结果地址: {}".format(status.url))
+    print(status.state.value + ("：" + status.error if status.error else ""))
     return 1
 
 
@@ -126,11 +138,219 @@ def _login(config: Dict[str, Any], logger: logging.Logger) -> int:
     password = get_password(config)
     client = EPortalClient(config, password, logger)
     result = client.login()
+    if result.state is LoginState.ONLINE:
+        logger.info("网络在线（本轮未提交认证）")
+        print("网络已在线，本次无需提交认证")
+        return 0
+    logger.log(logging.INFO if result.success else logging.WARNING, "%s", result.message)
     if result.success:
         print("认证成功: {}".format(result.message))
         return 0
-    print("认证失败: {}".format(result.message), file=sys.stderr)
+    print(result.message, file=sys.stderr)
     return 1
+
+
+class _Monitor:
+    """State for one running watcher. Only this thread may submit credentials."""
+
+    def __init__(self, config, logger, client, notify, tray):
+        self.client = client
+        self.logger = logger
+        self.notify = notify
+        self.tray = tray
+        self.interval = max(10, int(config.get("check_interval_seconds", 60)))
+        self.warmup = int(config.get("startup_delay_seconds", 0))
+        self.started = time.monotonic()
+        self.fast_until = self.started + self.warmup
+        self.link = None
+        self.previous = ""
+        self.first_check = True
+        self.timer_reported = False
+        self.manual = False
+        self._clear_confirmation()
+        self._reset_backoff()
+
+    def _clear_confirmation(self):
+        self.deadline = None
+        self.expired = False
+        self.recovery_used = False
+
+    def _reset_backoff(self):
+        self.error_delay = WATCH_ERROR_INITIAL_DELAY_SECONDS
+        self.inconclusive = 0
+
+    def wake(self):
+        # A notification may be a lease renewal on the same network, so it
+        # must not by itself lift a manual challenge or permit a second POST.
+        self.fast_until = time.monotonic() + self.warmup
+        self._reset_backoff()
+        if self.deadline is None:
+            self.client.clear_session_cookies()
+        self.logger.debug("网络状态变化或系统唤醒，立即复查")
+
+    def _backoff(self):
+        delay = self.error_delay
+        self.error_delay = min(2 * delay, WATCH_ERROR_MAX_DELAY_SECONDS)
+        return delay
+
+    def _report(self, message, level=logging.INFO):
+        if message == self.previous:
+            self.logger.debug("%s", message)
+        else:
+            self.logger.log(level, "%s", message)
+            self.previous = message
+
+    def _status(self, text, state):
+        if self.tray is not None:
+            try:
+                self.tray.update(text, state)
+            except Exception as error:
+                self.tray = None
+                self.logger.warning("托盘状态更新失败，继续后台监控（%s）", type(error).__name__)
+
+    def _online(self, now):
+        self._status("网络已连接", "online")
+        if self.manual:
+            self._report("等待人工处理期间检测到网络已在线")
+        elif self.deadline is not None and now <= self.deadline:
+            self._report(AUTH_VERIFIED_MESSAGE)
+        else:
+            self._report("网络在线（本轮未提交认证）")
+        self.manual = False
+        self._clear_confirmation()
+        self._reset_backoff()
+        return self.interval
+
+    def _wait_for_confirmation(self, now):
+        self._status("门户已受理，等待联网", "waiting")
+        remaining = self.deadline - now
+        if remaining > 0:
+            return min(5, remaining)
+        # Discard any form observed before the deadline. A further login
+        # requires a new probe, not a replay of a previously accepted request.
+        self.deadline = None
+        self.expired = True
+        self.client.clear_session_cookies()
+        self._report("联网确认超时，重新检查门户状态", logging.WARNING)
+        return 1
+
+    def _login(self, status, requested):
+        if self.manual:
+            self._status("请在校园网登录页完成认证", "manual")
+            self._report("等待人工完成认证")
+            if requested:
+                self.notify(status.url, "请在校园网登录页完成认证")
+            return self.interval
+        if self.expired:
+            if self.recovery_used or status.source not in ("学校发现入口", "外网探测"):
+                self.manual = True
+                reason = "门户受理后仍要求登录，请在校园网登录页确认"
+                self._report(reason, logging.WARNING)
+                self._status(reason, "manual")
+                self.notify(status.url, reason)
+                return self.interval
+            self.recovery_used = True
+            self.logger.info("重新发现校园网登录页，进行一次补充认证")
+
+        self.logger.info("发现校园网登录页%s", "（" + status.error + "）" if status.error else "")
+        self._status("正在登录校园网", "checking")
+        result = self.client.login(status)
+        self._report(result.message, logging.INFO if result.success else logging.WARNING)
+        if result.state is LoginState.RETRY:
+            self._status("认证暂未成功，稍后重试", "error")
+            return self._backoff()
+        self._reset_backoff()
+        if result.state is LoginState.PENDING:
+            now = time.monotonic()
+            accepted = result.accepted_at if result.accepted_at is not None else now
+            self.deadline = accepted + CONFIRMATION_TIMEOUT_SECONDS
+            return self._wait_for_confirmation(now)
+        if result.state is LoginState.MANUAL:
+            self.manual = True
+            self._status(result.message, "manual")
+            self.notify(status.url, result.message)
+        else:
+            self._status("网络已连接", "online")
+            self._clear_confirmation()
+        return self.interval
+
+    def _check(self, events, stop_event):
+        requested = events is not None and events.take_reconnect() is True
+        if requested:
+            self.logger.info("收到托盘重连请求，立即检查连接")
+            self._status("正在检查网络", "checking")
+        status = self.client.probe()
+        if requested:
+            self.logger.info("托盘重连检查结果：%s", status.state.value)
+        now = time.monotonic()
+        if self.first_check:
+            self.logger.info("首轮检查完成，耗时 %.3f 秒，结果 %s，依据 %s",
+                             now - self.started, status.state.value,
+                             status.source or status.error or "链路状态")
+            self.first_check = False
+
+        if self.link != status.link:
+            self.link = status.link
+            self._clear_confirmation()
+            self._reset_backoff()
+        if status.online:
+            return self._online(now)
+        if status.state is NetworkState.LINK_DOWN:
+            self._reset_backoff()
+            self._status("等待连接 Wi-Fi 或有线网络", "offline")
+            self._report(status.error)
+            return 1 if now < self.fast_until else 5
+        if status.state in (NetworkState.OTHER_WIFI, NetworkState.WIFI_UNKNOWN):
+            self._reset_backoff()
+            self._report(status.state.value)
+            if status.state is NetworkState.WIFI_UNKNOWN:
+                self._status(status.state.value, "error")
+                return min(5, self.interval)
+            self._status("非校园 Wi-Fi，已暂停认证", "offline")
+            return self.interval
+        if self.deadline is not None:
+            return self._wait_for_confirmation(now)
+        if status.state is NetworkState.UNKNOWN:
+            self.inconclusive += 1
+            if self.inconclusive == 1:
+                self._status("正在复查网络", "checking")
+                self.logger.debug("本轮探测无结论，2 秒后复查：%s", status.error)
+                return 2
+            self._status("网络状态未知，稍后重试", "error")
+            self._report("暂时无法判断：" + status.error, logging.WARNING)
+            return self._backoff()
+
+        self.inconclusive = 0
+        if status.state is NetworkState.PORTAL_ONLINE:
+            self._status(status.state.value, "waiting")
+            self._report(status.state.value)
+            return self._backoff()
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        if events is not None and events.consume():
+            # The transient form could refer to the old connection.
+            self.wake()
+            return 0
+        return self._login(status, requested)
+
+    def step(self, events, stop_event, timed):
+        try:
+            delay = self._check(events, stop_event)
+            if timed and not self.timer_reported and delay > 0:
+                detail = "正在复查网络" if self.inconclusive else self.previous
+                self.logger.info("首次定时复查完成，%s", detail)
+                self.timer_reported = True
+            return delay
+        except Exception as error:
+            delay = self._backoff()
+            self._status("检查连接时出错，稍后重试", "error")
+            if self.deadline is not None:
+                delay = min(delay, 5)
+            frames = " > ".join("{}:{}".format(frame.name, frame.lineno)
+                                for frame in traceback.extract_tb(error.__traceback__))
+            self.logger.error("监测循环异常 %s（%s），将在 %s 秒后重试",
+                              type(error).__name__, frames, delay)
+            return delay
 
 
 def run_watch(
@@ -138,36 +358,39 @@ def run_watch(
     logger: logging.Logger,
     client: EPortalClient,
     *,
-    wait: Callable[[float], None] = time.sleep,
+    wait: Callable[[float], Any] = time.sleep,
     stop_event: Any = None,
+    notify: Callable[[str, str], None] = notify_manual_login,
+    events: Optional[NetworkEvents] = None,
+    tray: Optional[TrayIcon] = None,
 ) -> int:
-    interval = max(10, int(config.get("check_interval_seconds", 60)))
-    initial_error_delay = WATCH_ERROR_INITIAL_DELAY_SECONDS
-    error_delay = initial_error_delay
-
+    monitor = _Monitor(config, logger, client, notify, tray)
+    timed = False
     while stop_event is None or not stop_event.is_set():
-        delay = interval
-        try:
-            status = client.probe()
-            if status.online:
-                logger.debug("网络在线，下次检查将在 %s 秒后进行", interval)
-            else:
-                logger.info("检测到未联网，开始认证")
-                result = client.login()
-                if result.success:
-                    logger.info("认证完成: %s", result.message)
-                else:
-                    logger.warning("认证未完成: %s", result.message)
-            error_delay = initial_error_delay
-        except Exception as error:
-            delay = error_delay
-            logger.exception("监测循环异常，将在 %s 秒后重试: %s", delay, error)
-            error_delay = min(error_delay * 2, WATCH_ERROR_MAX_DELAY_SECONDS)
-
+        delay = monitor.step(events, stop_event, timed)
         if stop_event is not None and stop_event.is_set():
             break
-        wait(delay)
+        interrupted = wait(delay)
+        timed = delay > 0 and not interrupted
+        if interrupted and (stop_event is None or not stop_event.is_set()):
+            monitor.wake()
     return 0
+
+
+def _process_age_seconds() -> Optional[float]:
+    """Include the native bootloader and interpreter in Windows startup timing."""
+    if sys.platform != "win32":
+        return None
+    process_times = ctypes.windll.kernel32.GetProcessTimes
+    filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+    process_times.argtypes = [wintypes.HANDLE] + [filetime_ptr] * 4
+    process_times.restype = wintypes.BOOL
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not process_times(wintypes.HANDLE(-1), ctypes.byref(created), ctypes.byref(exited),
+                         ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+    return max(0.0, time.time() - (ticks / 10_000_000 - 11_644_473_600))
 
 
 def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
@@ -180,20 +403,15 @@ def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
         stop_signal.reset()
         password = get_password(config)
         client = EPortalClient(config, password, logger)
-        startup_delay = max(0, int(config.get("startup_delay_seconds", 20)))
-        if startup_delay:
-            logger.info("等待网络初始化 %s 秒", startup_delay)
-            if stop_signal.wait(startup_delay):
-                logger.info("收到停止信号，监控退出")
-                return 0
-        logger.info("开始监测校园网")
-        return run_watch(
-            config,
-            logger,
-            client,
-            wait=stop_signal.wait,
-            stop_event=stop_signal,
-        )
+        with NetworkEvents(logger) as events, TrayIcon(logger, events.request_reconnect, _log_file(config)) as tray:
+            acknowledge_monitor_start()
+            age = _process_age_seconds()
+            detail = "，进程启动耗时 {:.3f} 秒".format(age) if age is not None else ""
+            logger.info("开始监测校园网 v%s，检查间隔 %s 秒%s", __version__, config["check_interval_seconds"], detail)
+            return run_watch(
+                config, logger, client, stop_event=stop_signal, events=events, tray=tray,
+                wait=lambda delay: events.wait(delay, stop_signal),
+            )
     finally:
         stop_signal.close()
         instance.close()
@@ -202,6 +420,9 @@ def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     args = _parser().parse_args(argv)
     path = args.config.expanduser().resolve()
+    if args.service is not None and args.command != "install":
+        print("--service 仅用于 install", file=sys.stderr)
+        return 2
     if args.command == "setup":
         try:
             return _setup(path)
@@ -216,16 +437,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             return 1
         try:
-            install_mode = install_task(path)
-        except (OSError, RuntimeError) as error:
+            config = _load_or_exit(path)
+            if not config.get("username") or not get_password(config):
+                raise ValueError("缺少账号或密码，请先运行 setup")
+            install_mode = install_and_start(path, args.service)
+        except (OSError, RuntimeError, ValueError) as error:
             print("安装开机任务失败: {}".format(error), file=sys.stderr)
             return 1
-        print("已安装自动连接: {}".format(install_mode))
+        print("后台监控已启动，已安装自动连接: {}".format(install_mode))
         return 0
     if args.command == "uninstall":
         try:
             uninstall_task()
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             print("卸载自动连接失败: {}".format(error), file=sys.stderr)
             return 1
         print("已卸载自动连接（配置与日志已保留）")

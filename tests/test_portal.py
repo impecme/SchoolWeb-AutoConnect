@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from schoolnet_autoconnect.link import CampusLink
 from schoolnet_autoconnect.portal import (
     EPortalClient,
     HttpResponse,
@@ -44,6 +45,8 @@ def make_client(**overrides):
     }
     config.update(overrides)
     client = EPortalClient(config, config.get("password", ""), logging.getLogger("test"))
+    client._select_link = lambda host: CampusLink(7, "WLAN", "192.0.2.7")
+    client._read_ssid = lambda index: b"iHBUT"
     client._fetch_page_info = lambda login_url, query_string: {}
     return client
 
@@ -141,14 +144,11 @@ class PortalTests(unittest.TestCase):
             b"Microsoft Connect Test",
         )
         with patch.object(
-            client, "_request", side_effect=[offline, auth_result, online]
+            client, "_request", side_effect=[
+                offline, auth_result, HttpResponse(200, "http://1.1.1.1/", b""), online
+            ]
         ):
-            with patch.object(
-                client,
-                "_fetch_login_page",
-                return_value=("http://172.16.54.18/eportal/index.jsp?mac=abc", LOGIN_HTML),
-            ):
-                result = client.login()
+            result = client.login()
         self.assertTrue(result.success)
         self.assertEqual(result.user_index, "test-index")
 
@@ -182,7 +182,7 @@ class PortalTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertIn("主机", result.message)
-        self.assertEqual(request.call_count, 2)
+        self.assertFalse(any(call.kwargs.get("method") == "POST" for call in request.call_args_list))
 
     def test_scheduled_task_command_keeps_custom_config_path(self):
         command = _task_command(Path(r"C:\Users\student\AppData\Local\SchoolWebAutoConnect\config.json"))
@@ -212,12 +212,15 @@ class PortalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             startup_path = Path(directory) / "Startup" / "SchoolWebAutoConnect.vbs"
             with patch(
-                "schoolnet_autoconnect.windows.subprocess.run",
+                "schoolnet_autoconnect.windows._register_logon_task",
                 return_value=SimpleNamespace(
                     returncode=1,
                     stdout="",
                     stderr="ERROR: Access is denied.",
                 ),
+            ), patch("schoolnet_autoconnect.windows.installed_app_root", return_value=Path(directory) / "app"), patch(
+                "schoolnet_autoconnect.windows._task_result",
+                return_value=SimpleNamespace(returncode=1, stdout="", stderr="Cannot find the file specified"),
             ), patch(
                 "schoolnet_autoconnect.windows._startup_script_path",
                 return_value=startup_path,

@@ -1,8 +1,10 @@
 {
   "portal_base_url": "http://172.16.54.18/eportal/",
+  "campus_ssids": null,
   "login_url": "",
   "probe_url": "http://www.msftconnecttest.com/connecttest.txt",
   "probe_expected_body": "Microsoft Connect Test",
+  "backup_probe_url": "http://www.msftncsi.com/ncsi.txt",
   "service": "auto",
   "username": "",
   "password_encrypt": "auto",

@@ -9,6 +9,11 @@ if not exist "%APP%" (
     pause
     exit /b 1
 )
+if not exist "%~dp0_internal\python313.dll" (
+    echo 缺少运行库，请先完整解压 ZIP，再从解压目录运行此脚本。
+    pause
+    exit /b 1
+)
 
 "%APP%" setup
 if errorlevel 1 (
@@ -17,6 +22,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo 配置完成。请继续双击 install_one_click.cmd 完成登录验证和开机安装。
+echo 配置完成。请双击 install_one_click.cmd，让后台监控载入新设置。
 pause
 exit /b 0

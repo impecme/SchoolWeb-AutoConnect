@@ -9,6 +9,11 @@ if not exist "%APP%" (
     pause
     exit /b 1
 )
+if not exist "%~dp0_internal\python313.dll" (
+    echo 缺少运行库，请先完整解压 ZIP，再从解压目录运行此脚本。
+    pause
+    exit /b 1
+)
 
 "%APP%" uninstall
 if errorlevel 1 (
