@@ -16,6 +16,7 @@ HBUT_SSIDS = ("iHBUT", "I HBUT", "IHBUT")
 DEFAULT_CONFIG: Dict[str, Any] = {
     "portal_base_url": "http://172.16.54.18/eportal/",
     "campus_ssids": None,
+    "auto_reconnect_wifi": True,
     "login_url": "",
     "probe_url": "http://www.msftconnecttest.com/connecttest.txt",
     "probe_expected_body": "Microsoft Connect Test",
@@ -93,6 +94,8 @@ def http_origin(url: str) -> Tuple[str, str, int]:
 
 
 def validate_config(values: Mapping[str, Any]) -> None:
+    if not isinstance(values.get("auto_reconnect_wifi", True), bool):
+        raise ValueError("auto_reconnect_wifi 必须为 true 或 false")
     names = values.get("campus_ssids")
     if names is not None:
         if not isinstance(names, list):

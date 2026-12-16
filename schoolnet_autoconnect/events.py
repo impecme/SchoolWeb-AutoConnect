@@ -80,9 +80,15 @@ def _ip_callback(row_type):
         if listener is None:
             return
         row = pointer.contents
-        # NET_LUID.IfType excludes loopback, TUN and other software tunnels.
+        # Tunnel changes can affect DNS even on sockets bound to the physical NIC.
+        # Wake the consumer only. Never pass a tunnel as a candidate for login.
         kind = row.luid >> 48
-        if row.family != socket.AF_INET or not row.index or kind not in link._LINK_KINDS:
+        if row.family != socket.AF_INET or not row.index:
+            return
+        if kind in (53, 131) and change in (1, 2):
+            _notify(context, "tunnel", (row.luid, change))
+            return
+        if kind not in link._LINK_KINDS:
             return
         # WLAN metrics can fluctuate every few seconds without a network
         # transition. Rely on the more precise notifications when available.

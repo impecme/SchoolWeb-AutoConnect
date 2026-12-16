@@ -507,7 +507,7 @@ class MonitorTimingTests(unittest.TestCase):
     def test_address_change_and_resume_each_reset_long_backoff(self):
         unknown = NetworkState.UNKNOWN
         self.run_steps([(unknown, self.wlan)] * 7 + [(unknown, self.other)] * 3, events={9})
-        self.assertEqual(self.delays, [2, 10, 20, 40, 80, 160, 300, 2, 10, 2])
+        self.assertEqual(self.delays, [2, 5, 10, 15, 15, 15, 15, 2, 5, 2])
         self.assertEqual(self.submitted, [])
 
     def test_resume_interrupts_online_wait_and_restarts_fast_link_checks(self):

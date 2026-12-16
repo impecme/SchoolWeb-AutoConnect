@@ -7,7 +7,7 @@
 Windows PowerShell 校验示例：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\SchoolWebAutoConnect-0.2.7-win64.zip
+Get-FileHash -Algorithm SHA256 .\SchoolWebAutoConnect-0.2.8-win64.zip
 ```
 
 将输出的哈希值与同版本 `.zip.sha256` 文件中的值逐位比较，字母大小写等效。如果 GitHub 账号失陷，ZIP 和同账号下的校验文件可能同时被替换。

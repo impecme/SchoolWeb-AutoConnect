@@ -117,9 +117,10 @@ class NetworkEventTests(unittest.TestCase):
         self.assertEqual((events._Interface.luid.offset, events._Interface.index.offset), (8, 16))
         self.assertEqual((events._Unicast.luid.offset, events._Unicast.index.offset), (32, 40))
         with self.listener as listener:
-            for kind in (24, 53, 131):  # loopback, Wintun, tunnel
+            for kind in (24, 53, 131):  # ignore loopback and tunnel parameter noise
                 self.ip_change(kind=kind)
-                self.ip_change(1, kind=kind, address="10.1.2.3")
+                self.ip_change(0, kind=kind, address="10.1.2.3")
+            self.ip_change(1, kind=24, address="127.0.0.1")
             self.ip_change(3)
             self.ip_change(index=0)
             self.ip_change(family=socket.AF_INET6)
@@ -136,6 +137,18 @@ class NetworkEventTests(unittest.TestCase):
             self.ip_change(2, address="10.1.2.3")
             self.assertTrue(listener.consume())
             self.assertFalse(listener.consume())
+
+    def test_tunnel_appearance_and_removal_wake_physical_probe_only(self):
+        with self.listener as listener:
+            for kind in (53, 131):
+                self.ip_change(1, kind=kind, index=17, address="198.18.0.1")
+                self.assertTrue(listener.wait(0, self.stop))
+                self.ip_change(2, kind=kind, index=17)
+                self.assertTrue(listener.wait(0, self.stop))
+                self.ip_change(2, kind=kind, index=17)
+                self.assertFalse(listener.consume())
+            self.hardware.assert_not_called()
+            self.assertFalse(listener.take_reconnect())
 
     def test_debounce_preserves_changes_and_expires(self):
         with self.listener as listener, patch.object(events.time, "monotonic", return_value=100) as clock:

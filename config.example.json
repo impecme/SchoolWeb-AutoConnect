@@ -1,6 +1,7 @@
 {
   "portal_base_url": "http://172.16.54.18/eportal/",
   "campus_ssids": null,
+  "auto_reconnect_wifi": true,
   "login_url": "",
   "probe_url": "http://www.msftconnecttest.com/connecttest.txt",
   "probe_expected_body": "Microsoft Connect Test",

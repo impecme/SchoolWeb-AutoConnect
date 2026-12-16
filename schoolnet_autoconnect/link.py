@@ -6,8 +6,9 @@ import ctypes
 import ipaddress
 import os
 import socket
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Iterator, Optional, Union
@@ -26,6 +27,7 @@ class CampusLink:
 _WINDOWS = os.name == "nt"
 _LINK_KINDS = {6: "以太网", 71: "WLAN"}  # IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211
 _IP_UNICAST_IF = 31  # Defined in Winsock ws2ipdef.h even when Python omits the constant.
+_DNS_SLOTS = threading.BoundedSemaphore(2)
 
 
 class _SockaddrIn(ctypes.Structure):
@@ -109,39 +111,50 @@ class _Connection(ctypes.Structure):
     ]
 
 
-def current_ssid(index: int) -> Optional[bytes]:
-    """Read only the current association on the selected adapter, without scanning."""
+@contextmanager
+def _wlan_client(index: int):
     if not _WINDOWS:
-        return None
+        raise OSError("Windows WLAN unavailable")
+    result, row = _interface_row(index)
+    if result or row.kind != 71:
+        raise OSError("WLAN adapter unavailable")
+    wlan = ctypes.WinDLL("wlanapi.dll")
     handle = ctypes.c_void_p()
+    open_client = wlan.WlanOpenHandle
+    open_client.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.POINTER(ctypes.c_void_p)]
+    if open_client(2, None, ctypes.byref(ctypes.c_uint32()), ctypes.byref(handle)):
+        raise OSError("WLAN unavailable")
+    try:
+        yield wlan, handle, row.guid
+    finally:
+        wlan.WlanCloseHandle(handle, None)
+
+
+def _wlan_query(client, opcode, structure):
+    wlan, handle, guid = client
     data = ctypes.c_void_p()
     size = ctypes.c_uint32()
+    query = wlan.WlanQueryInterface
+    query.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                      ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
     try:
-        result, row = _interface_row(index)
-        if result or row.kind != 71:
-            return None
-        wlan = ctypes.WinDLL("wlanapi.dll")
-        open_client = wlan.WlanOpenHandle
-        open_client.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
-                                ctypes.POINTER(ctypes.c_void_p)]
-        query = wlan.WlanQueryInterface
-        query.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
-                          ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        if open_client(2, None, ctypes.byref(ctypes.c_uint32()), ctypes.byref(handle)):
-            return None
-        try:
-            # wlan_intf_opcode_current_connection = 7, wlan_interface_state_connected = 1.
-            if query(handle, row.guid, 7, None, ctypes.byref(size), ctypes.byref(data), None):
-                return None
-            if not data.value or size.value < ctypes.sizeof(_Connection):
-                return None
-            info = ctypes.cast(data, ctypes.POINTER(_Connection)).contents
+        if (query(handle, guid, opcode, None, ctypes.byref(size), ctypes.byref(data), None)
+                or not data.value or size.value < ctypes.sizeof(structure)):
+            raise OSError("WLAN query failed")
+        return structure.from_buffer_copy(ctypes.string_at(data, ctypes.sizeof(structure)))
+    finally:
+        if data.value:
+            wlan.WlanFreeMemory(data)
+
+
+def current_ssid(index: int) -> Optional[bytes]:
+    """Read only the current association on the selected adapter, without scanning."""
+    try:
+        with _wlan_client(index) as client:
+            info = _wlan_query(client, 7, _Connection)
             if info.state == 1 and 0 < info.length <= 32:
                 return bytes(info.ssid[:info.length])
-        finally:
-            if data.value:
-                wlan.WlanFreeMemory(data)
-            wlan.WlanCloseHandle(handle, None)
     except (AttributeError, OSError):
         return None
     return None
@@ -214,6 +227,38 @@ def _literal_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
         return None
 
 
+def _resolve(host, port, timeout):
+    # Winsock's synchronous resolver does not observe a socket timeout.
+    # Never queue late work or let a worker open a socket after a network change.
+    ip = _literal_ipv4(host)
+    if ip is not None:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(ip), port))]
+    if timeout is None:
+        return socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    done = threading.Event()
+    result = []
+
+    def lookup():
+        try:
+            result.extend(socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM))
+        except OSError:
+            pass
+        finally:
+            _DNS_SLOTS.release()
+            done.set()
+
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise socket.gaierror(socket.EAI_AGAIN, "DNS 查询仍在等待")
+    try:
+        threading.Thread(target=lookup, name="campus-dns", daemon=True).start()
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    if not done.wait(timeout) or not result:
+        raise socket.gaierror(socket.EAI_AGAIN, "DNS 查询超时或失败")
+    return result
+
+
 def select_campus_link(portal_host: str) -> Optional[CampusLink]:
     """Prefer the portal's route when physical, or the sole eligible physical link."""
     ip = _literal_ipv4(portal_host)
@@ -228,7 +273,7 @@ def select_campus_link(portal_host: str) -> Optional[CampusLink]:
     if ip is not None:
         return links.get(_best_interface(ip))
     try:
-        answers = socket.getaddrinfo(portal_host, None, socket.AF_INET, socket.SOCK_STREAM)
+        answers = _resolve(portal_host, None, 3)
     except OSError:
         return None
     destinations = {ipaddress.IPv4Address(answer[4][0]) for answer in answers}
@@ -261,7 +306,7 @@ def _connect(get_link, address, timeout, source_address):
     io_timeout = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
     deadline = time.monotonic() + io_timeout if io_timeout is not None and io_timeout > 0 else None
     last_error = OSError("目标没有可用的 IPv4 地址")
-    for _, _, _, _, target in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+    for _, _, _, _, target in _resolve(host, port, io_timeout):
         attempt_timeout = io_timeout
         if deadline is not None:
             attempt_timeout = deadline - time.monotonic()

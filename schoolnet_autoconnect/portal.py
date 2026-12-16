@@ -47,6 +47,10 @@ class ManualLoginRequired(PortalError):
 class _TransportError(PortalError):
     """The original destination was unavailable before any redirect."""
 
+    def __init__(self, message: str, *, unreachable: bool = False):
+        super().__init__(message)
+        self.unreachable = unreachable
+
 
 class NetworkState(Enum):
     ONLINE = "已在线"
@@ -99,6 +103,7 @@ class ProbeResult:
     error: str = ""
     link: Optional[CampusLink] = None
     source: str = ""
+    unreachable_ssid: Optional[bytes] = None
 
     @property
     def online(self) -> bool:
@@ -367,7 +372,12 @@ class EPortalClient:
                 or (result.status != 200 and result.status not in _TRANSIENT_STATUS)
             )):
                 raise PortalError(_transport_error(error)) from None
-            raise _TransportError(_transport_error(error)) from None
+            reason = error.reason if isinstance(error, URLError) else error
+            # Exclude permission errors, exhausted sockets and partial HTTP bodies.
+            no_route = (isinstance(reason, (TimeoutError, socket.gaierror, ConnectionResetError,
+                                             ConnectionAbortedError))
+                        or getattr(reason, "winerror", None) in (10050, 10051, 10064, 10065))
+            raise _TransportError(_transport_error(error), unreachable=result is None and no_route) from None
         except ValueError:
             raise PortalError("请求地址格式不正确") from None
 
@@ -439,6 +449,9 @@ class EPortalClient:
         reasons = []
         portal_session = None
         allow_backup = self._backup_enabled()
+        # Never infer a broken association from DNS or a particular HTTP code.
+        # Require a complete round of transport failures on the campus defaults.
+        unreachable = (allow_backup and not configured and ssid in (name.encode() for name in HBUT_SSIDS))
         for stage, url in candidates:
             live = stage in ("外网探测", "学校发现入口")
             if portal_session and not live:
@@ -448,6 +461,7 @@ class EPortalClient:
             attempted.add(url)
             try:
                 response = self._request(url, discovery=True)
+                unreachable = False
                 state = self._classify(response, external, stage)
                 if response.status == 511:
                     allow_backup = False
@@ -476,10 +490,13 @@ class EPortalClient:
                     return state
                 reasons.append("{} HTTP {}".format(stage, state.status))
             except PortalError as error:
+                if not isinstance(error, _TransportError) or not error.unreachable:
+                    unreachable = False
                 if not isinstance(error, _TransportError):
                     allow_backup = False
                 reasons.append("{}：{}".format(stage, error))
             except ValueError:
+                unreachable = False
                 allow_backup = False
                 reasons.append("{}：跳转地址无效".format(stage))
 
@@ -488,14 +505,18 @@ class EPortalClient:
         if allow_backup and not portal_session:
             try:
                 response = self._request_backup(link)
+                unreachable = False
                 if (response.status == 200 and response.url == DEFAULT_BACKUP_PROBE_URL
                         and response.matches_body(_BACKUP_BODY) and not response.has_redirect_hint()):
                     return ProbeResult(NetworkState.ONLINE, response.status, link=link,
                                        source="备用外网探测", error="；".join(reasons))
                 reasons.append("备用外网探测 HTTP {}".format(response.status))
             except PortalError as error:
+                if not isinstance(error, _TransportError) or not error.unreachable:
+                    unreachable = False
                 reasons.append("备用外网探测：{}".format(error))
-        return portal_session or ProbeResult(NetworkState.UNKNOWN, error="；".join(reasons), link=link)
+        return portal_session or ProbeResult(NetworkState.UNKNOWN, error="；".join(reasons), link=link,
+                                             unreachable_ssid=ssid if unreachable else None)
 
     @staticmethod
     def _looks_like_login_page(url: str, body: str) -> bool:

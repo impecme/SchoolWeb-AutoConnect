@@ -17,6 +17,7 @@ from .config import default_config_path, get_password, load_config, save_config
 from .dpapi import protect
 from .events import NetworkEvents
 from .portal import AUTH_VERIFIED_MESSAGE, EPortalClient, LoginState, NetworkState, PortalError
+from .recovery import WifiRecovery
 from .services import SERVICES, known_service, service_code, service_label
 from .tray import TrayIcon
 from .windows import (SingleInstance, StopSignal, acknowledge_monitor_start, install_and_start,
@@ -196,6 +197,7 @@ class _Monitor:
         self.first_check = True
         self.timer_reported = False
         self.manual = False
+        self.wifi = WifiRecovery(logger) if config.get("auto_reconnect_wifi", True) else None
         self._clear_confirmation()
         self._reset_backoff()
 
@@ -212,6 +214,8 @@ class _Monitor:
         # A notification may be a lease renewal on the same network, so it
         # must not by itself lift a manual challenge or permit a second POST.
         self.fast_until = time.monotonic() + self.warmup
+        if self.wifi:
+            self.wifi.reset()
         self._reset_backoff()
         if self.deadline is None:
             self.client.clear_session_cookies()
@@ -300,6 +304,8 @@ class _Monitor:
             self.notify(status.url, result.message)
         else:
             self._status("网络已连接", "online")
+            if self.wifi:
+                self.wifi.online(time.monotonic())
             self._clear_confirmation()
         return self.interval
 
@@ -322,6 +328,16 @@ class _Monitor:
             self.link = status.link
             self._clear_confirmation()
             self._reset_backoff()
+        if self.wifi:
+            blocked = (self.manual or self.deadline is not None or self.expired
+                       or (stop_event is not None and stop_event.is_set()))
+            if status.unreachable_ssid and events is not None and events.consume():
+                self.wake()
+                return 0
+            if self.wifi.observe(status, now, blocked=blocked):
+                self._status("正在重连校园 Wi-Fi", "waiting")
+                self.wake()
+                return 1
         if status.online:
             return self._online(now)
         if status.state is NetworkState.LINK_DOWN:
@@ -345,9 +361,16 @@ class _Monitor:
                 self._status("正在复查网络", "checking")
                 self.logger.debug("本轮探测无结论，2 秒后复查：%s", status.error)
                 return 2
-            self._status("网络状态未知，稍后重试", "error")
+            if status.unreachable_ssid:
+                self._status("校内外均不可达，正在复查校园 Wi-Fi", "error")
+            elif "DNS 解析失败" in status.error:
+                self._status("DNS 解析失败，正在复查网络", "error")
+            else:
+                self._status("网络状态未知，稍后重试", "error")
             self._report("暂时无法判断：" + status.error, logging.WARNING)
-            return self._backoff()
+            # Passive network checks may recover without a new WLAN event.
+            # Keep their cadence separate from failed credential submissions.
+            return min(self.interval, 15, 5 * (self.inconclusive - 1))
 
         self.inconclusive = 0
         if status.state is NetworkState.PORTAL_ONLINE:
@@ -371,6 +394,8 @@ class _Monitor:
                 self.timer_reported = True
             return delay
         except Exception as error:
+            if self.wifi:
+                self.wifi.reset()
             delay = self._backoff()
             self._status("检查连接时出错，稍后重试", "error")
             if self.deadline is not None:

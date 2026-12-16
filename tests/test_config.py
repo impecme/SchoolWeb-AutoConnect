@@ -11,6 +11,13 @@ from schoolnet_autoconnect.config import load_config, merged_config, validate_co
 
 
 class ConfigTests(unittest.TestCase):
+    def test_wifi_recovery_opt_out_requires_a_boolean(self):
+        self.assertIs(merged_config()["auto_reconnect_wifi"], True)
+        validate_config(merged_config({"auto_reconnect_wifi": False}))
+        for invalid in ("false", 0, None):
+            with self.assertRaisesRegex(ValueError, "auto_reconnect_wifi"):
+                validate_config(merged_config({"auto_reconnect_wifi": invalid}))
+
     def test_wifi_names_are_optional_and_limited_by_utf8_octets(self):
         for names in (None, [], ["iHBUT", "I HBUT"], ["校园", "a" * 32]):
             validate_config(merged_config({"campus_ssids": names}))

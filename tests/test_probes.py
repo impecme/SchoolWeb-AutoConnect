@@ -1,10 +1,15 @@
 import io
+import socket
+import tempfile
 import unittest
 from email.message import Message
+from http.client import RemoteDisconnected
+from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.request import Request
 from urllib.response import addinfourl
 
+from schoolnet_autoconnect.cli import _Monitor
 from schoolnet_autoconnect.config import (
     DEFAULT_BACKUP_PROBE_URL, DEFAULT_CONFIG, merged_config, validate_config,
 )
@@ -64,6 +69,47 @@ class ProbeTests(unittest.TestCase):
         result = self.client.probe()
         self.assertFalse(self.responses, "Expected further probe requests")
         return result
+
+    def test_wifi_repair_requires_every_destination_to_be_unreachable(self):
+        dns = socket.gaierror("temporary failure")
+        failure = TimeoutError()
+        down = self.probe(failure, dns, failure, failure, dns)
+        self.assertEqual(down.unreachable_ssid, b"iHBUT")
+        for attempts in (
+            (failure, dns, *BARE_PORTAL, dns),
+            (UPGRADE, dns, failure, failure, dns),
+            (failure, dns, failure, failure, reply(status=503)),
+            (failure, dns, failure, PermissionError(), dns),
+            (failure, redirect(FORM), failure, failure, failure),
+        ):
+            self.assertIsNone(self.probe(*attempts).unreachable_ssid)
+        self.client._select_link = lambda host: CampusLink(9, "以太网", "192.0.2.8")
+        self.assertIsNone(self.probe(failure, dns, failure, failure, dns).unreachable_ssid)
+
+    def test_replay_dns_failure_then_portal_disconnect_then_recovery_without_tray(self):
+        # Replay the observed paths through urllib, the portal and the real watch decisions.
+        dns, failure = socket.gaierror("DNS"), TimeoutError()
+        partial = (failure, dns, *BARE_PORTAL, dns)
+        total = (failure, dns, RemoteDisconnected(), RemoteDisconnected(), dns)
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "schoolnet_autoconnect.recovery.default_config_path", return_value=Path(tmp) / "config.json"
+        ), patch("schoolnet_autoconnect.recovery.reassociate", return_value=True) as repair, \
+                patch("schoolnet_autoconnect.cli.time.monotonic") as clock, patch.object(self.client, "login") as submit:
+            clock.return_value = 0
+            monitor = _Monitor(self.client.config, Mock(), self.client, Mock(), Mock())
+            for at, replies, count, expected_wait in ((0, partial, 0, 2), (12, total, 0, 5),
+                                                      (24, total, 0, 10), (36, total, 1, 1),
+                                                      (41, (UPGRADE, PRIMARY), 1, 60)):
+                self.responses = list(replies)
+                self.requests, self.hosts, self.timeouts = [], [], []
+                clock.return_value = at
+                delay = monitor.step(None, None, False)
+                self.assertFalse(self.responses)
+                self.assertEqual(repair.call_count, count)
+                self.assertEqual(delay, expected_wait)
+            monitor.logger.error.assert_not_called()
+            submit.assert_not_called()
+            repair.assert_called_once_with(WLAN, b"iHBUT")
 
     def test_legacy_hbut_timeout_uses_anonymous_backup_on_same_link(self):
         del self.client.config["backup_probe_url"]

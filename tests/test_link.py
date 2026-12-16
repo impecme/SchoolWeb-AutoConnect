@@ -6,6 +6,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
@@ -173,6 +174,31 @@ class SelectionTests(unittest.TestCase):
 
 
 class SocketTests(unittest.TestCase):
+    def test_slow_dns_obeys_socket_deadline_and_abandoned_work_is_bounded(self):
+        gate = threading.Event()
+        workers = []
+
+        def stall(*args):
+            workers.append(threading.current_thread())
+            gate.wait(0.6)
+            raise socket.gaierror("DNS failure")
+
+        with patch.object(socket, "getaddrinfo", side_effect=stall), patch.object(socket, "socket") as create:
+            start = time.monotonic()
+            try:
+                for _ in range(5):
+                    with self.assertRaises(socket.gaierror):
+                        link._connect(lambda: WLAN, ("probe.test", 80), 0.05, None)
+                    self.assertLess(time.monotonic() - start, 0.45)
+                self.assertLessEqual(len(workers), 2)
+                self.assertTrue(workers)
+            finally:
+                gate.set()
+                for thread in workers:
+                    if thread is not threading.current_thread():
+                        thread.join(1)
+            create.assert_not_called()
+
     def setUp(self):
         windows = patch.object(link, "_WINDOWS", True)
         windows.start()
