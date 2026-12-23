@@ -734,25 +734,40 @@ def uninstall_task() -> None:
         _uninstall_task_and_files()
 
 
-def _uninstall_task_and_files() -> None:
-    completed = subprocess.run(
-        ["schtasks.exe", "/Delete", "/TN", TASK_NAME, "/F"],
-        capture_output=True,
-        text=True,
-        encoding="mbcs",
-        errors="replace",
-        check=False,
-    )
-    detail = (completed.stderr or completed.stdout).strip()
+def _remove_startup_entries() -> list[str]:
     errors = []
-    if not _request_monitor_stop():
-        errors.append("后台监控未能在 5 秒内停止")
-    if completed.returncode != 0 and not _is_task_not_found(detail):
-        errors.append(detail or "schtasks 卸载失败")
+    try:
+        completed = _task_result("/Delete", "/TN", TASK_NAME, "/F")
+        detail = (completed.stderr or completed.stdout).strip()
+        if completed.returncode != 0 and not _is_task_not_found(detail):
+            errors.append(detail or "删除计划任务失败")
+    except OSError as error:
+        errors.append("无法删除计划任务: {}".format(error))
     try:
         _remove_startup_script()
     except OSError as error:
         errors.append("删除当前用户启动项失败: {}".format(error))
+    return errors
+
+
+def stop_monitor(*, disable=False, from_watch=False) -> None:
+    """Cooperatively exit. Never uninstall the application or modify network settings."""
+    if os.name != "nt":
+        raise RuntimeError("此操作仅支持 Windows")
+    with _installation_lock():
+        errors = []
+        if not from_watch and not _request_monitor_stop(30):
+            errors.append("后台监控未能在 30 秒内停止")
+        if disable:
+            errors.extend(_remove_startup_entries())
+        if errors:
+            raise RuntimeError("；".join(errors))
+
+
+def _uninstall_task_and_files() -> None:
+    errors = _remove_startup_entries()
+    if not _request_monitor_stop():
+        errors.append("后台监控未能在 5 秒内停止")
     try:
         _remove_installed_application()
     except (OSError, RuntimeError, ValueError) as error:

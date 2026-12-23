@@ -30,6 +30,45 @@ _IP_UNICAST_IF = 31  # Defined in Winsock ws2ipdef.h even when Python omits the 
 _DNS_SLOTS = threading.BoundedSemaphore(2)
 
 
+class ForwardingConflict(OSError):
+    """A tunnel can intercept even sockets pinned to a forwarding adapter."""
+
+
+class _IpInterfaceRow(ctypes.Structure):
+    # MIB_IPINTERFACE_ROW through ForwardingEnabled. Reserve space for the
+    # rest of the row that GetIpInterfaceEntry writes, including ZoneIndices.
+    _fields_ = [
+        ("family", ctypes.c_uint16), ("luid", ctypes.c_uint64),
+        ("index", ctypes.c_uint32), ("max_reassembly_size", ctypes.c_uint32),
+        ("identifier", ctypes.c_uint64), ("min_interval", ctypes.c_uint32),
+        ("max_interval", ctypes.c_uint32), ("advertising", ctypes.c_ubyte),
+        ("forwarding", ctypes.c_ubyte), ("rest", ctypes.c_ubyte * 214),
+    ]
+
+
+def _forwarding(index: int) -> bool:
+    query = ctypes.windll.iphlpapi.GetIpInterfaceEntry
+    query.argtypes = [ctypes.POINTER(_IpInterfaceRow)]
+    query.restype = ctypes.c_uint32
+    row = _IpInterfaceRow(family=socket.AF_INET, index=index)
+    return query(ctypes.byref(row)) == 0 and bool(row.forwarding)
+
+
+def _check_forwarding(index, destination):
+    try:
+        if not _forwarding(index):
+            return
+        route = _best_interface(ipaddress.IPv4Address(destination))
+        if not route or route == index:
+            return
+        error, row = _interface_row(route)
+        if error or row.kind not in (53, 131) or not _forwarding(route):
+            return
+    except (AttributeError, OSError):
+        return  # The regular socket binding still applies on older Windows versions.
+    raise ForwardingConflict("TUN 与物理网卡同时启用了 IPv4 转发")
+
+
 class _SockaddrIn(ctypes.Structure):
     _fields_ = [
         ("family", ctypes.c_uint16), ("port", ctypes.c_uint16),
@@ -307,6 +346,7 @@ def _connect(get_link, address, timeout, source_address):
     deadline = time.monotonic() + io_timeout if io_timeout is not None and io_timeout > 0 else None
     last_error = OSError("目标没有可用的 IPv4 地址")
     for _, _, _, _, target in _resolve(host, port, io_timeout):
+        _check_forwarding(link.index, target[0])
         attempt_timeout = io_timeout
         if deadline is not None:
             attempt_timeout = deadline - time.monotonic()

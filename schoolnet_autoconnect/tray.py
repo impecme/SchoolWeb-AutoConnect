@@ -12,13 +12,15 @@ import threading
 from contextlib import ExitStack
 from ctypes import wintypes as w
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 from . import __version__
 
 
 WINDOW_CLASS = f"SchoolWebAutoConnect.Tray.{os.getpid()}"
 CMD_RECONNECT, CMD_LOG = 1001, 1002
+CMD_EXIT, CMD_DISABLE = 1003, 1004
+CMD_ROAM = 1005
 _WM_CLOSE, _WM_COMMAND, _WM_RBUTTONUP = 0x0010, 0x0111, 0x0205
 _WM_TRAY, _WM_UPDATE = 0x8001, 0x8002  # WM_APP + 1, 2
 _NIM_ADD, _NIM_MODIFY, _NIM_DELETE = 0, 1, 2
@@ -127,9 +129,12 @@ def _tooltip(text: str) -> str:
 class TrayIcon:
     """The callback runs on the UI thread and should only signal the watch loop."""
 
-    def __init__(self, logger: logging.Logger, on_reconnect: Callable[[], None], log_path: Path):
+    def __init__(self, logger: logging.Logger, on_reconnect: Callable[[], None], log_path: Path,
+                 on_stop: Optional[Callable[[bool], None]] = None, roaming=None):
         self._logger = logger
         self._on_reconnect = on_reconnect
+        self._on_stop = on_stop
+        self._roaming = roaming
         self._log_path = log_path
         self._lock = threading.Lock()
         self._status = ("正在检查网络", "checking")
@@ -244,6 +249,10 @@ class TrayIcon:
                     self._on_reconnect()
                 elif wparam == CMD_LOG:
                     self._open_log()
+                elif wparam == CMD_ROAM and self._roaming is not None:
+                    self._roaming.set_enabled(not self._roaming.enabled())
+                elif wparam in (CMD_EXIT, CMD_DISABLE) and self._on_stop:
+                    self._on_stop(wparam == CMD_DISABLE)
             else:
                 return self._api.DefWindowProcW(hwnd, message, wparam, lparam)
         except Exception as error:
@@ -262,7 +271,13 @@ class TrayIcon:
             _checked(api.AppendMenuW(menu, 0x01, 0, "状态：" + status))  # MF_GRAYED
             _checked(api.AppendMenuW(menu, 0x800, 0, None))  # MF_SEPARATOR
             _checked(api.AppendMenuW(menu, 0, CMD_RECONNECT, "立即重连"))
+            if self._roaming is not None and self._roaming.allowed:
+                checked = 0x08 if self._roaming.enabled() else 0
+                _checked(api.AppendMenuW(menu, checked, CMD_ROAM, "弱信号或故障时自动切换接入点"))
             _checked(api.AppendMenuW(menu, 0, CMD_LOG, "查看日志"))
+            _checked(api.AppendMenuW(menu, 0x800, 0, None))
+            _checked(api.AppendMenuW(menu, 0, CMD_EXIT, "退出监控（下次登录恢复）"))
+            _checked(api.AppendMenuW(menu, 0, CMD_DISABLE, "停用并取消开机启动"))
             api.SetForegroundWindow(hwnd)
             api.TrackPopupMenu(menu, 0x02, point.x, point.y, 0, hwnd, None)  # TPM_RIGHTBUTTON
             api.PostMessageW(hwnd, 0, 0, 0)  # WM_NULL lets a second menu open normally.

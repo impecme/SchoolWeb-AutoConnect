@@ -28,6 +28,15 @@ class _SequenceClient:
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_stop_and_disable_do_not_need_a_valid_configuration(self):
+        with patch("schoolnet_autoconnect.cli.stop_monitor") as stop, \
+                patch("schoolnet_autoconnect.cli._load_or_exit", side_effect=AssertionError):
+            for action in ("stop", "disable"):
+                self.assertEqual(main([action]), 0)
+                stop.assert_called_with(disable=action == "disable")
+            stop.side_effect = RuntimeError("Access is denied")
+            self.assertEqual(main(["disable"]), 1)
+
     def test_watch_recovers_with_backoff_and_resets_after_success(self):
         online = ProbeResult(NetworkState.ONLINE, 200)
         client = _SequenceClient(

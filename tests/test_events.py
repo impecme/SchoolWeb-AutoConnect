@@ -150,6 +150,26 @@ class NetworkEventTests(unittest.TestCase):
             self.hardware.assert_not_called()
             self.assertFalse(listener.take_reconnect())
 
+    def test_event_generation_coalesces_duplicates_and_retains_only_safe_labels(self):
+        with self.listener as listener:
+            self.assertEqual(listener.generation, 0)
+            self.wlan_change(21)
+            self.wlan_change(21)
+            self.ip_change(1, kind=53, index=17, address="198.18.0.1")
+            self.wlan_change(10)
+            self.assertEqual(listener.generation, 3)
+            notices = listener.take_changes()
+            self.assertEqual([kind for _, kind in notices], ["无线断开", "隧道接口新增", "无线连接完成"])
+            self.assertNotIn("198.18", str(notices))
+            self.assertFalse(listener.take_changes())
+            self.assertTrue(listener.consume())  # The wake-up is independent of diagnostics.
+            listener.request_reconnect()
+            self.assertEqual(listener.generation, 3)
+            for _ in range(20):
+                self.wlan_change(21)
+                self.wlan_change(10)
+            self.assertEqual(len(listener.take_changes()), 16)
+
     def test_debounce_preserves_changes_and_expires(self):
         with self.listener as listener, patch.object(events.time, "monotonic", return_value=100) as clock:
             self.ip_change(kind=6)

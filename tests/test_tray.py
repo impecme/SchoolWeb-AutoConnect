@@ -75,16 +75,27 @@ class TrayTests(unittest.TestCase):
         self.api.PostMessageW.assert_called_once()
         self.assertTrue(icon_data(self.api.Shell_NotifyIconW.call_args.args[1]).szTip.endswith("未连接"))
 
-    def test_native_menu_only_offers_reconnect_and_log(self):
+    def test_native_menu_offers_exit_and_disable_separately(self):
         self.icon.update("等待 Wi-Fi & DHCP", "waiting")
         self.api.CreatePopupMenu.return_value = 77
         self.icon._window_proc(42, tray._WM_TRAY, 1, tray._WM_RBUTTONUP)
         self.assertEqual(self.api.AppendMenuW.call_args_list, [
             call(77, 1, 0, "状态：等待 Wi-Fi && DHCP"), call(77, 0x800, 0, None),
             call(77, 0, tray.CMD_RECONNECT, "立即重连"), call(77, 0, tray.CMD_LOG, "查看日志"),
+            call(77, 0x800, 0, None),
+            call(77, 0, tray.CMD_EXIT, "退出监控（下次登录恢复）"),
+            call(77, 0, tray.CMD_DISABLE, "停用并取消开机启动"),
         ])
         self.api.TrackPopupMenu.assert_called_once()
         self.api.DestroyMenu.assert_called_once_with(77)
+        self.reconnect.assert_not_called()
+
+    def test_exit_and_disable_only_signal_the_monitor(self):
+        stop = Mock()
+        self.icon._on_stop = stop
+        self.icon._window_proc(42, tray._WM_COMMAND, tray.CMD_EXIT, 0)
+        self.icon._window_proc(42, tray._WM_COMMAND, tray.CMD_DISABLE, 0)
+        self.assertEqual(stop.call_args_list, [call(False), call(True)])
         self.reconnect.assert_not_called()
 
     @patch.object(tray.subprocess, "Popen")

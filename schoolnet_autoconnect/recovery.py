@@ -3,18 +3,53 @@
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import time
 from urllib.parse import urlsplit
 
 from . import link
 from .config import DEFAULT_CONFIG, HBUT_SSIDS, atomic_write, default_config_path
-from .portal import NetworkState
+from .portal import NetworkState, _SCHOOL_ENTRY
 
 
 _COOLDOWN = 15 * 60
 _MIN_OUTAGE = 20
 _CONNECTED = 1
 _DISCONNECTED = 4
+_ROUTE_TARGETS = (
+    ipaddress.IPv4Address("0.0.0.0"),
+    ipaddress.IPv4Address(urlsplit(_SCHOOL_ENTRY).hostname),
+    ipaddress.IPv4Address(urlsplit(DEFAULT_CONFIG["portal_base_url"]).hostname),
+)
+
+
+def cooling(directory):
+    """Both recovery paths share one budget, including across monitor upgrades."""
+    now = int(time.time())
+    for name in ("wifi-reconnect.timestamp", "wifi-roaming.timestamp"):
+        try:
+            if now - int((directory / name).read_bytes()) < _COOLDOWN:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _routing_warning(wifi):
+    # A bound probe can fail while Windows is routing traffic through a TUN.
+    # Check destinations, not adapter names or the mere existence of a VPN.
+    try:
+        for ip in _ROUTE_TARGETS:
+            index = link._best_interface(ip)
+            if not index:
+                break
+            if index != wifi.index:
+                return "系统路由经过其他网卡（可能是 TUN 或 VPN），跳过强制断开"
+        else:
+            return ""
+    except (AttributeError, OSError):
+        pass
+    return "无法确认网络路由，已保留 Wi-Fi 连接"
 
 
 class _Parameters(ctypes.Structure):
@@ -61,7 +96,7 @@ def _state(client):
     return link._wlan_query(client, 6, ctypes.c_uint32).value
 
 
-def reassociate(previous, ssid):
+def reassociate(previous, ssid, stop_event=None):
     """Request the existing profile on this adapter. Only a subsequent probe confirms recovery."""
     if previous.kind != "WLAN" or ssid not in (s.encode() for s in HBUT_SSIDS):
         return False
@@ -75,7 +110,9 @@ def reassociate(previous, ssid):
             return False
         connect = wlan.WlanConnect
         params = _Parameters(mode=0, profile=profile, bss_type=1)
-        if _profile(client, ssid) != profile or wlan.WlanDisconnect(handle, guid, None):
+        if (_profile(client, ssid) != profile or _routing_warning(previous)
+                or (stop_event is not None and stop_event.is_set())
+                or wlan.WlanDisconnect(handle, guid, None)):
             return False
         # Disconnect is asynchronous. Do not override another association.
         accepted = False
@@ -104,8 +141,9 @@ def reassociate(previous, ssid):
 
 
 class WifiRecovery:
-    def __init__(self, logger):
+    def __init__(self, logger, directory=None):
         self.logger = logger
+        self.directory = directory
         self.attempted = False
         self.repair_started = None
         self.reset()
@@ -114,6 +152,7 @@ class WifiRecovery:
         self.identity = None
         self.first = 0
         self.count = 0
+        self.route_warning = ""
 
     def online(self, now):
         if self.repair_started is not None:
@@ -121,13 +160,19 @@ class WifiRecovery:
             self.repair_started = None
         self.attempted = False
 
-    def observe(self, status, now, *, blocked=False):
+    def observe(self, status, now, *, blocked=False, stop_event=None):
         if status.online:
             self.online(now)
         if (blocked or self.attempted or status.state is not NetworkState.UNKNOWN
                 or not status.unreachable_ssid or not status.link or status.link.kind != "WLAN"):
             self.reset()
             return False
+        warning = _routing_warning(status.link)
+        if warning:
+            self.reset()
+            self.route_warning = warning
+            return False
+        self.route_warning = ""
         identity = status.link, status.unreachable_ssid
         if self.identity != identity:
             self.identity = identity
@@ -137,15 +182,15 @@ class WifiRecovery:
             return False
 
         # Persist only the timestamp. A monitor restart must not defeat the cooldown.
-        stamp = default_config_path().with_name("wifi-reconnect.timestamp")
+        directory = self.directory or default_config_path().parent
+        stamp = directory / "wifi-reconnect.timestamp"
         try:
-            wall = int(time.time())
-            if stamp.exists() and wall - int(stamp.read_bytes()) < _COOLDOWN:
+            if cooling(directory):
                 return False
-            atomic_write(stamp, str(wall).encode("ascii"))
+            atomic_write(stamp, str(int(time.time())).encode("ascii"))
             self.attempted = True
             self.logger.warning("校园 Wi-Fi 连续 %d 轮校内外均不可达，尝试重连原网络", self.count)
-            if reassociate(*identity):
+            if reassociate(*identity, stop_event):
                 self.repair_started = now
                 self.logger.info("已请求 Windows 重连原校园 Wi-Fi，等待联网复核")
                 return True

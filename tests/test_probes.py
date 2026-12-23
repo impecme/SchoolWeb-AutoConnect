@@ -86,7 +86,8 @@ class ProbeTests(unittest.TestCase):
         self.client._select_link = lambda host: CampusLink(9, "以太网", "192.0.2.8")
         self.assertIsNone(self.probe(failure, dns, failure, failure, dns).unreachable_ssid)
 
-    def test_replay_dns_failure_then_portal_disconnect_then_recovery_without_tray(self):
+    @patch("schoolnet_autoconnect.link._best_interface", return_value=WLAN.index)
+    def test_replay_dns_failure_then_portal_disconnect_then_recovery_without_tray(self, route):
         # Replay the observed paths through urllib, the portal and the real watch decisions.
         dns, failure = socket.gaierror("DNS"), TimeoutError()
         partial = (failure, dns, *BARE_PORTAL, dns)
@@ -98,8 +99,11 @@ class ProbeTests(unittest.TestCase):
             clock.return_value = 0
             monitor = _Monitor(self.client.config, Mock(), self.client, Mock(), Mock())
             for at, replies, count, expected_wait in ((0, partial, 0, 2), (12, total, 0, 5),
-                                                      (24, total, 0, 10), (36, total, 1, 1),
-                                                      (41, (UPGRADE, PRIMARY), 1, 60)):
+                                                      (24, total, 0, 5), (36, total, 1, 1),
+                                                      (41, (UPGRADE, PRIMARY), 1, 5),
+                                                      (46, (UPGRADE, PRIMARY), 1, 15),
+                                                      (61, (UPGRADE, PRIMARY), 1, 30),
+                                                      (91, (UPGRADE, PRIMARY), 1, 60)):
                 self.responses = list(replies)
                 self.requests, self.hosts, self.timeouts = [], [], []
                 clock.return_value = at
@@ -109,7 +113,66 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(delay, expected_wait)
             monitor.logger.error.assert_not_called()
             submit.assert_not_called()
-            repair.assert_called_once_with(WLAN, b"iHBUT")
+            repair.assert_called_once_with(WLAN, b"iHBUT", None)
+
+    def test_stop_requested_during_discovery_skips_following_requests(self):
+        self.client.stop_requested = lambda: bool(self.requests)
+        self.assertEqual(self.probe(UPGRADE).state, NetworkState.UNKNOWN)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_change_mid_timeout_abandons_remaining_gets_without_repair(self):
+        self.client.network_generation = lambda: len(self.hosts)
+        result = self.probe(TimeoutError("do not log"))
+        self.assertTrue(result.interrupted)
+        self.assertIsNone(result.unreachable_ssid)
+        self.assertEqual(len(self.hosts), 1)
+        self.assertIn("学校发现入口", result.timings)
+        self.assertNotIn("do not log", result.timings)
+
+    def test_change_with_valid_form_discards_credentials_and_rechecks(self):
+        self.client.network_generation = lambda: int(bool(self.requests))
+        self.hosts, self.requests, self.timeouts = [], [], []
+        self.responses = [redirect(FORM), reply(LOGIN_HTML)]
+        monitor = _Monitor(self.client.config, Mock(), self.client, Mock(), Mock())
+        with patch.object(self.client, "login") as submit:
+            self.assertEqual(monitor.step(None, None, False), 0)
+            self.assertFalse(self.responses)
+            self.assertIsNone(monitor.outage_ssid)
+            self.assertIsNone(monitor.online_link)
+            self.assertEqual(monitor.inconclusive, 0)
+            submit.assert_not_called()
+
+    def test_timeout_diagnostics_only_contain_stage_names_and_durations(self):
+        result = self.probe(*[TimeoutError("do not log")] * 5)
+        for stage in ("学校发现入口", "外网探测", "门户首页", "门户登录页", "备用外网探测"):
+            self.assertIn(stage, result.timings)
+        self.assertEqual(result.timings.count("ms"), 5)
+        for private in ("http", "172.", "iHBUT", "do not log"):
+            self.assertNotIn(private, result.timings)
+
+    @patch("schoolnet_autoconnect.link._best_interface", return_value=37)
+    def test_proxy_outage_keeps_wlan_and_resumes_verification(self, route):
+        monitor = _Monitor(self.client.config, Mock(), self.client, Mock(), Mock())
+        with patch("schoolnet_autoconnect.recovery.reassociate") as repair, \
+                patch.object(self.client, "login") as submit, \
+                patch("schoolnet_autoconnect.cli.time.monotonic") as clock:
+            for at in (0, 9, 18, 27, 42):
+                clock.return_value = at
+                self.responses = [TimeoutError(), socket.gaierror(), RemoteDisconnected(),
+                                  RemoteDisconnected(), socket.gaierror()]
+                self.requests, self.hosts, self.timeouts = [], [], []
+                monitor.step(None, None, False)
+                self.assertFalse(self.responses)
+            self.assertIn("TUN", monitor.tray.update.call_args.args[0])
+            self.assertIn("TUN", monitor.previous)
+            for expected in (5, 15, 30, 60):
+                self.responses = [UPGRADE, PRIMARY]
+                self.assertEqual(monitor.step(None, None, False), expected)
+                self.assertFalse(self.responses)
+            monitor.tray.update.assert_called_with("网络已连接", "online")
+            monitor.logger.error.assert_not_called()
+            repair.assert_not_called()
+            submit.assert_not_called()
 
     def test_legacy_hbut_timeout_uses_anonymous_backup_on_same_link(self):
         del self.client.config["backup_probe_url"]

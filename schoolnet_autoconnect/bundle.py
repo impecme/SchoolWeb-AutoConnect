@@ -16,7 +16,7 @@ INTERNAL = "_internal"
 MANIFEST = "runtime-manifest.json"
 RELEASE_ASSETS = (
     "install_one_click.cmd", "configure_one_click.cmd", "switch_service_one_click.cmd",
-    "uninstall_one_click.cmd",
+    "stop_one_click.cmd", "disable_one_click.cmd", "uninstall_one_click.cmd",
     "README.md", "LICENSE", "SECURITY.md",
 )
 

@@ -514,7 +514,7 @@ class MonitorTimingTests(unittest.TestCase):
         self.run_steps([(NetworkState.ONLINE, self.wlan)] * 2 + [
             (NetworkState.LINK_DOWN, None), (NetworkState.AUTH_REQUIRED, self.other)
         ], events={2}, result=LoginState.VERIFIED)
-        self.assertEqual(self.delays, [60, 60, 1, 60])
+        self.assertEqual(self.delays, [60, 60, 1, 5])  # Verify recovery after losing the address.
         self.assertEqual(self.submitted, [61])
 
     def test_wakeup_is_not_reported_as_a_timer_expiring(self):

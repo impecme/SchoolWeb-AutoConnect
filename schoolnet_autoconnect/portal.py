@@ -25,7 +25,7 @@ from urllib.request import (
 
 from . import __version__
 from .config import DEFAULT_BACKUP_PROBE_URL, DEFAULT_CONFIG, HBUT_SSIDS, http_origin
-from .link import CampusLink, bound_handlers, current_ssid, select_campus_link
+from .link import CampusLink, ForwardingConflict, bound_handlers, current_ssid, select_campus_link
 from .services import known_service, service_code, service_label
 
 
@@ -42,6 +42,10 @@ class PortalError(RuntimeError):
 
 class ManualLoginRequired(PortalError):
     """An explicit portal response requires action by the signed-in user."""
+
+
+class _NetworkChanged(Exception):
+    """Abort discovery between requests, without touching authentication."""
 
 
 class _TransportError(PortalError):
@@ -104,6 +108,8 @@ class ProbeResult:
     link: Optional[CampusLink] = None
     source: str = ""
     unreachable_ssid: Optional[bytes] = None
+    timings: str = ""
+    interrupted: bool = False
 
     @property
     def online(self) -> bool:
@@ -145,6 +151,8 @@ class _NoRedirects(HTTPRedirectHandler):
 
 def _transport_error(exc: BaseException) -> str:
     reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ForwardingConflict):
+        return "TUN 与网卡 IPv4 转发冲突风险，已跳过请求"
     if isinstance(reason, socket.gaierror):
         return "DNS 解析失败"
     if isinstance(reason, TimeoutError):
@@ -280,12 +288,14 @@ class EPortalClient:
             names = HBUT_SSIDS if self.origin[1] == "172.16.54.18" else ()
         self._allowed_ssids = {name.encode("utf-8") for name in names}
         self._read_ssid = current_ssid
+        self.stop_requested = lambda: False
+        self.network_generation = lambda: 0
         self._ssid = None
         # Campus credentials must go directly to the local portal, even if a
         # system-wide HTTP proxy is configured for normal browsing.
         self.opener = build_opener(
             ProxyHandler({}), _PortalRedirects(self.portal_base), HTTPCookieProcessor(self.cookies),
-            *bound_handlers(lambda: self.link),
+            *bound_handlers(lambda: None if self.stop_requested() else self.link),
         )
         self.user_agent = (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -314,7 +324,8 @@ class EPortalClient:
     def _request_backup(self, link: CampusLink) -> HttpResponse:
         # This opener has no access to portal cookies, request headers or
         # redirect targets. Pin the same physical link for its only GET.
-        opener = build_opener(ProxyHandler({}), _NoRedirects(), *bound_handlers(lambda: link))
+        opener = build_opener(ProxyHandler({}), _NoRedirects(),
+                              *bound_handlers(lambda: None if self.stop_requested() else link))
         opener.addheaders = []
         request = Request(DEFAULT_BACKUP_PROBE_URL, headers={"Cache-Control": "no-cache"})
         return self._read_response(opener, request, self._discovery_timeout(split=True), len(_BACKUP_BODY) + 1)
@@ -328,6 +339,8 @@ class EPortalClient:
         *,
         discovery: bool = False,
     ) -> HttpResponse:
+        if self.stop_requested():
+            raise PortalError("监控已停止")
         if method != "GET" or data is not None:
             self._validate_credential_endpoint(url)
             if self.link and self.link.kind == "WLAN" and self._allowed_ssids:
@@ -414,6 +427,28 @@ class EPortalClient:
         return ProbeResult(NetworkState.UNKNOWN, response.status, error="页面未提供有效的认证状态")
 
     def probe(self) -> ProbeResult:
+        generation = self.network_generation()
+        timings = []
+
+        def timed(stage, function, *args, **kwargs):
+            if generation != self.network_generation():
+                raise _NetworkChanged
+            started = time.perf_counter()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                timings.append("{} {:.0f}ms".format(stage, 1000 * (time.perf_counter() - started)))
+
+        try:
+            result = self._probe(timed)
+            if generation != self.network_generation():
+                raise _NetworkChanged
+        except _NetworkChanged:
+            result = ProbeResult(NetworkState.UNKNOWN, error="探测期间网络发生变化", interrupted=True)
+        result.timings = "，".join(timings)
+        return result
+
+    def _probe(self, timed) -> ProbeResult:
         link = self._select_link(self.origin[1])
         ssid = None
         if link and link.kind == "WLAN" and self._allowed_ssids:
@@ -453,6 +488,8 @@ class EPortalClient:
         # Require a complete round of transport failures on the campus defaults.
         unreachable = (allow_backup and not configured and ssid in (name.encode() for name in HBUT_SSIDS))
         for stage, url in candidates:
+            if self.stop_requested():
+                return ProbeResult(NetworkState.UNKNOWN, error="监控已停止")
             live = stage in ("外网探测", "学校发现入口")
             if portal_session and not live:
                 break
@@ -460,7 +497,7 @@ class EPortalClient:
                 continue
             attempted.add(url)
             try:
-                response = self._request(url, discovery=True)
+                response = timed(stage, self._request, url, discovery=True)
                 unreachable = False
                 state = self._classify(response, external, stage)
                 if response.status == 511:
@@ -478,7 +515,8 @@ class EPortalClient:
                         target = urljoin(response.url, unescape(jump.group(1)))
                         if http_origin(target) == self.origin and target not in attempted:
                             attempted.add(target)
-                            state = self._classify(self._request(target, discovery=True), external, stage)
+                            follow = timed("门户跳转", self._request, target, discovery=True)
+                            state = self._classify(follow, external, stage)
                 state.link = link
                 state.source = stage
                 if state.state is NetworkState.PORTAL_ONLINE:
@@ -502,9 +540,9 @@ class EPortalClient:
 
         # Always give trusted pages a chance to supply a fresh form first.
         # A bare portal homepage or index without AC context is inconclusive.
-        if allow_backup and not portal_session:
+        if allow_backup and not portal_session and not self.stop_requested():
             try:
-                response = self._request_backup(link)
+                response = timed("备用外网探测", self._request_backup, link)
                 unreachable = False
                 if (response.status == 200 and response.url == DEFAULT_BACKUP_PROBE_URL
                         and response.matches_body(_BACKUP_BODY) and not response.has_redirect_hint()):

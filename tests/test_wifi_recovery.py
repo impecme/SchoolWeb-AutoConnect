@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from schoolnet_autoconnect import link, recovery
 from schoolnet_autoconnect.cli import run_watch
@@ -20,6 +20,9 @@ ONLINE = ProbeResult(NetworkState.ONLINE, link=WIFI)
 
 class WatchRecoveryTests(unittest.TestCase):
     def setUp(self):
+        routes = patch.object(link, "_best_interface", return_value=WIFI.index)
+        self.route = routes.start()
+        self.addCleanup(routes.stop)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / "config.json"
@@ -55,7 +58,35 @@ class WatchRecoveryTests(unittest.TestCase):
     def test_repair_after_three_confirmed_rounds_only_once_until_online(self):
         repairs = self.drive([OUTAGE] * 60 + [ONLINE])
         self.assertEqual(repairs, [28])
-        self.repair.assert_called_once_with(WIFI, SSID)
+        self.repair.assert_called_once_with(WIFI, SSID, ANY)
+
+    def test_tunnel_or_ambiguous_route_never_disconnects_wifi_or_burns_cooldown(self):
+        for routes in ((37, 37), (5, 37), (37, 5), (0, 5)):
+            self.route.side_effect = lambda ip: routes[int(str(ip) == "1.1.1.1")]
+            self.assertFalse(self.drive([OUTAGE] * 6))
+        self.repair.assert_not_called()
+        self.route.side_effect = None
+        self.assertEqual(self.drive([OUTAGE] * 4), [28])
+
+    def test_routed_failure_resets_count_and_explains_why_wifi_is_preserved(self):
+        guard = recovery.WifiRecovery(Mock())
+        for at in (0, 11):
+            self.assertFalse(guard.observe(OUTAGE, at))
+        self.route.return_value = 37
+        self.assertFalse(guard.observe(OUTAGE, 23))
+        self.assertIn("TUN", guard.route_warning)
+        self.route.return_value = WIFI.index
+        for at in (31, 45):
+            self.assertFalse(guard.observe(OUTAGE, at))
+        self.assertFalse(guard.route_warning)
+        self.assertTrue(guard.observe(OUTAGE, 53))
+
+    def test_route_lookup_failure_is_safe(self):
+        self.route.side_effect = OSError()
+        guard = recovery.WifiRecovery(Mock())
+        for at in (0, 10, 20, 30):
+            self.assertFalse(guard.observe(OUTAGE, at))
+        self.repair.assert_not_called()
 
     def test_cooldown_persists_across_monitor_restarts(self):
         with patch.object(recovery.time, "time", return_value=5000) as clock:
@@ -96,6 +127,7 @@ class NativeRecoveryTests(unittest.TestCase):
                         ctypes.c_uint32(1), self.info]
         for target, key, options in [
             (link, "_WINDOWS", {"new": True}),
+            (link, "_best_interface", {"return_value": WIFI.index}),
             (link, "select_campus_link", {"return_value": WIFI}),
             (link, "_interface_row", {"return_value": (0, self.row)}),
             (ctypes, "WinDLL", {"return_value": self.wlan, "create": True}),
@@ -122,6 +154,17 @@ class NativeRecoveryTests(unittest.TestCase):
     def test_roam_or_missing_profile_aborts_before_disconnect(self):
         self.queries[2] = link._Connection(state=1)
         self.assertFalse(recovery.reassociate(WIFI, SSID))
+        self.wlan.WlanDisconnect.assert_not_called()
+
+    def test_route_change_between_confirmation_and_disconnect_aborts(self):
+        link._best_interface.return_value = 37
+        self.assertFalse(recovery.reassociate(WIFI, SSID))
+        self.wlan.WlanDisconnect.assert_not_called()
+
+    def test_stop_during_last_profile_check_prevents_disconnect(self):
+        stop = threading.Event()
+        stop.set()
+        self.assertFalse(recovery.reassociate(WIFI, SSID, stop))
         self.wlan.WlanDisconnect.assert_not_called()
 
     def test_transient_query_failure_and_rejected_connect_do_not_repeat_disconnect(self):

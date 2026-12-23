@@ -656,6 +656,37 @@ class WindowsInstallTests(unittest.TestCase):
                 elif kind == "junction as app root":
                     app_root.rmdir()
 
+    def test_disable_preserves_installed_runtime_and_cleans_both_entries(self):
+        self.target.mkdir(parents=True)
+        marker = self.target / "keep"
+        marker.touch()
+        startup = windows._startup_script_path()
+        startup.parent.mkdir(parents=True, exist_ok=True)
+        startup.touch()
+        with patch.object(windows, "_task_result", return_value=SimpleNamespace(
+                returncode=0, stderr="", stdout="")) as command, patch.object(
+                windows, "_request_monitor_stop", return_value=True) as stop:
+            windows.stop_monitor(disable=True)
+        stop.assert_called_once()
+        command.assert_called_once_with("/Delete", "/TN", windows.TASK_NAME, "/F")
+        self.assertTrue(marker.exists())
+        self.assertFalse(startup.exists())
+
+    def test_stop_does_not_change_startup_and_failure_is_reported(self):
+        with patch.object(windows, "_task_result") as command, patch.object(
+                windows, "_request_monitor_stop", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "停止"):
+                windows.stop_monitor()
+            command.assert_not_called()
+
+    def test_disable_reports_scheduler_denial_and_still_stops(self):
+        with patch.object(windows, "_task_result", return_value=SimpleNamespace(
+                returncode=1, stderr="Access is denied", stdout="")), patch.object(
+                windows, "_request_monitor_stop", return_value=True) as stop:
+            with self.assertRaisesRegex(RuntimeError, "Access is denied"):
+                windows.stop_monitor(disable=True)
+            stop.assert_called_once()
+
     def test_uninstall_reports_access_denied_after_removing_startup_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -174,6 +174,28 @@ class SelectionTests(unittest.TestCase):
 
 
 class SocketTests(unittest.TestCase):
+    def test_forwarded_tun_route_stops_before_public_probe_or_portal_post(self):
+        tunnel = link._IfRow(kind=53)
+        with patch.object(link, "_forwarding", create=True, return_value=True), \
+                patch.object(link, "_best_interface", return_value=37), \
+                patch.object(link, "_interface_row", return_value=(0, tunnel)), \
+                patch.object(socket, "getaddrinfo", return_value=a_records("192.0.2.20")), \
+                patch.object(socket, "socket") as create:
+            for host in ("www.msftconnecttest.com", PORTAL):
+                with self.assertRaisesRegex(OSError, "TUN"):
+                    link._connect(lambda: WLAN, (host, 80), 2, None)
+            create.assert_not_called()
+
+    def test_physical_route_or_tun_without_forwarding_keeps_bound_socket(self):
+        for route, kind, forwarded in ((5, 71, [5]), (37, 53, []), (37, 53, [5]), (10, 6, [5, 10])):
+            with self.subTest(route=route, forwarded=forwarded), \
+                    patch.object(link, "_forwarding", create=True, side_effect=forwarded.__contains__), \
+                    patch.object(link, "_best_interface", return_value=route), \
+                    patch.object(link, "_interface_row", return_value=(0, link._IfRow(kind=kind))), \
+                    patch.object(socket, "socket") as create:
+                self.assertIs(link._connect(lambda: WLAN, (PORTAL, 80), 2, None), create.return_value)
+                create.return_value.connect.assert_called_once_with((PORTAL, 80))
+
     def test_slow_dns_obeys_socket_deadline_and_abandoned_work_is_bounded(self):
         gate = threading.Event()
         workers = []
@@ -203,6 +225,11 @@ class SocketTests(unittest.TestCase):
         windows = patch.object(link, "_WINDOWS", True)
         windows.start()
         self.addCleanup(windows.stop)
+        # Test adapter 5 can also be a live, forwarding WLAN on the host.
+        # Only the dedicated routing cases above opt into forwarding.
+        forwarding = patch.object(link, "_forwarding", return_value=False)
+        forwarding.start()
+        self.addCleanup(forwarding.stop)
         default = patch.object(socket, "create_connection", side_effect=AssertionError("unbound socket"))
         default.start()
         self.addCleanup(default.stop)

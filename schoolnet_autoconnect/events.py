@@ -9,6 +9,7 @@ import math
 import socket
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 from functools import partial
 
@@ -68,6 +69,16 @@ def _notify(context, source, change):
         if previous and previous[0] == change and now - previous[1] < _DEBOUNCE:
             return
         listener._recent[source] = (change, now)
+        listener.generation += 1
+        if source == "wlan":
+            kind = "无线断开" if change[1] == 21 else "无线连接完成"
+        elif source == "tunnel":
+            kind = "隧道接口移除" if change[1] == 2 else "隧道接口新增"
+        elif source == "power":
+            kind = "系统唤醒"
+        else:
+            kind = "IPv4 地址变化" if source is _Unicast else "物理接口变化"
+        listener._changes.append((now, kind))
         listener._wake.set()
 
 
@@ -185,6 +196,8 @@ class NetworkEvents:
 
     def __init__(self, logger: logging.Logger):
         self._logger = logger
+        self.generation = 0
+        self._changes = deque(maxlen=16)
         self._wake = None
         self._reconnect = threading.Event()
         self._recent = {}
@@ -294,6 +307,13 @@ class NetworkEvents:
     def consume(self) -> bool:
         """Take one pending notification without waiting."""
         return self._wake is not None and self._wake.consume()
+
+    def take_changes(self):
+        # Only the watch thread logs events. Never copy adapter IDs or addresses.
+        with _lock:
+            changes = tuple(self._changes)
+            self._changes.clear()
+        return changes
 
     def request_reconnect(self) -> None:
         """Coalesce tray clicks and wake the single owner of the HTTP session."""

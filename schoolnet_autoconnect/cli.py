@@ -18,10 +18,11 @@ from .dpapi import protect
 from .events import NetworkEvents
 from .portal import AUTH_VERIFIED_MESSAGE, EPortalClient, LoginState, NetworkState, PortalError
 from .recovery import WifiRecovery
+from .roaming import WifiRoaming
 from .services import SERVICES, known_service, service_code, service_label
 from .tray import TrayIcon
 from .windows import (SingleInstance, StopSignal, acknowledge_monitor_start, install_and_start,
-                      notify_manual_login, uninstall_task)
+                      notify_manual_login, stop_monitor, uninstall_task)
 
 
 WATCH_ERROR_INITIAL_DELAY_SECONDS = 10
@@ -50,7 +51,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("setup", "check", "login", "watch", "install", "uninstall"),
+        choices=("setup", "check", "login", "watch", "install", "stop", "disable", "uninstall",
+                 "roam-on", "roam-off", "roam-status"),
         default="check",
     )
     return parser
@@ -183,7 +185,7 @@ def _login(config: Dict[str, Any], logger: logging.Logger) -> int:
 class _Monitor:
     """State for one running watcher. Only this thread may submit credentials."""
 
-    def __init__(self, config, logger, client, notify, tray):
+    def __init__(self, config, logger, client, notify, tray, roaming=None, wait=time.sleep):
         self.client = client
         self.logger = logger
         self.notify = notify
@@ -197,7 +199,13 @@ class _Monitor:
         self.first_check = True
         self.timer_reported = False
         self.manual = False
-        self.wifi = WifiRecovery(logger) if config.get("auto_reconnect_wifi", True) else None
+        self.wifi = (WifiRecovery(logger, roaming.directory if roaming else None)
+                     if config.get("auto_reconnect_wifi", True) else None)
+        self.roaming = roaming
+        self.wait = wait
+        self.loss_since = None
+        self.next_detail = 0
+        self.followups = []
         self._clear_confirmation()
         self._reset_backoff()
 
@@ -216,6 +224,9 @@ class _Monitor:
         self.fast_until = time.monotonic() + self.warmup
         if self.wifi:
             self.wifi.reset()
+        if self.roaming:
+            self.roaming.clear_fault()
+            self.roaming.reset()
         self._reset_backoff()
         if self.deadline is None:
             self.client.clear_session_cookies()
@@ -252,7 +263,46 @@ class _Monitor:
         self.manual = False
         self._clear_confirmation()
         self._reset_backoff()
-        return self.interval
+        return self._confirmed_delay(now)
+
+    def _confirmed_delay(self, now):
+        if self.loss_since is not None:
+            self.logger.info("自首轮异常探测开始 %.1f 秒后确认联网，安排短期复查",
+                             now - self.loss_since)
+            self.loss_since = None
+            self.followups = [5, 15, 30]
+        return min(self.interval, self.followups.pop(0)) if self.followups else self.interval
+
+    def _record_changes(self, events):
+        changes = getattr(events, "take_changes", lambda: ())()
+        if not isinstance(changes, tuple) or not changes:
+            return
+        now = time.monotonic()
+        labels = "，".join("{}（{:.1f} 秒前）".format(kind, now - at) for at, kind in changes)
+        radio = self.roaming.describe() if self.roaming else ""
+        self.logger.info("网络事件：%s%s", labels, "，" + radio if radio else "")
+        if any(kind == "无线断开" for _, kind in changes):
+            self.followups = [5, 15, 30]
+
+    def _diagnose(self, status, started, now):
+        if status.state in (NetworkState.OTHER_WIFI, NetworkState.WIFI_UNKNOWN):
+            self.loss_since = None
+            self.followups.clear()
+            return
+        if status.unreachable_ssid or (status.state is NetworkState.LINK_DOWN and self.link):
+            if self.loss_since is None:
+                self.loss_since = started
+                self.next_detail = 0
+        if status.online and self.loss_since is not None:
+            self.logger.info("联网复核依据 %s，耗时 %.1f 秒，%s", status.source or "链路",
+                             now - started, status.timings)
+        if (status.state in (NetworkState.UNKNOWN, NetworkState.LINK_DOWN)
+                and now >= self.next_detail):
+            self.next_detail = now + 30
+            radio = self.roaming.describe(status.link) if self.roaming else ""
+            self.logger.info("异常探测耗时 %.1f 秒，%s，%s%s", now - started,
+                             "校内外均不可达" if status.unreachable_ssid else status.state.value,
+                             status.timings or "未发出网络请求", "，" + radio if radio else "")
 
     def _wait_for_confirmation(self, now):
         self._status("门户已受理，等待联网", "waiting")
@@ -307,17 +357,31 @@ class _Monitor:
             if self.wifi:
                 self.wifi.online(time.monotonic())
             self._clear_confirmation()
+            return self._confirmed_delay(time.monotonic())
         return self.interval
 
     def _check(self, events, stop_event):
+        generation = getattr(events, "generation", None)
+        self._record_changes(events)
         requested = events is not None and events.take_reconnect() is True
         if requested:
             self.logger.info("收到托盘重连请求，立即检查连接")
             self._status("正在检查网络", "checking")
+        started = time.monotonic()
         status = self.client.probe()
+        if stop_event is not None and stop_event.is_set():
+            return 0
         if requested:
             self.logger.info("托盘重连检查结果：%s", status.state.value)
         now = time.monotonic()
+        if status.interrupted:
+            if events is not None:
+                events.consume()
+            self.logger.info("网络变化，中止旧探测并立即复查，耗时 %.1f 秒，%s",
+                             now - started, status.timings)
+            self.wake()
+            return 0
+        self._diagnose(status, started, now)
         if self.first_check:
             self.logger.info("首轮检查完成，耗时 %.3f 秒，结果 %s，依据 %s",
                              now - self.started, status.state.value,
@@ -334,11 +398,36 @@ class _Monitor:
             if status.unreachable_ssid and events is not None and events.consume():
                 self.wake()
                 return 0
-            if self.wifi.observe(status, now, blocked=blocked):
+            if self.roaming:
+                def interrupted():
+                    return ((stop_event is not None and stop_event.is_set())
+                            or generation != getattr(events, "generation", None))
+
+                if (blocked or self.wifi.attempted or status.state is not NetworkState.UNKNOWN
+                        or not status.unreachable_ssid):
+                    self.roaming.clear_fault()
+                elif self.roaming.recover(status.link, status.unreachable_ssid, now, interrupted, self.wait):
+                    self.wake()
+                    if interrupted():
+                        return 0
+                    if self.roaming.pending:
+                        self._status("正在复核校园 Wi-Fi 接入点切换", "waiting")
+                        return 5
+                    return 1
+                if interrupted():
+                    self.wake()
+                    return 0
+            if self.wifi.observe(status, now, blocked=blocked, stop_event=stop_event):
                 self._status("正在重连校园 Wi-Fi", "waiting")
                 self.wake()
                 return 1
+            if (not blocked and not self.wifi.attempted and status.state is NetworkState.UNKNOWN
+                    and status.unreachable_ssid and status.link and status.link.kind == "WLAN"):
+                # A TUN prevents forced disconnects. Independent radio evidence can
+                # still justify an opt-in BSSID request on this same physical link.
+                self.outage_ssid = status.unreachable_ssid
         if status.online:
+            self.online_link = status.link
             return self._online(now)
         if status.state is NetworkState.LINK_DOWN:
             self._reset_backoff()
@@ -361,15 +450,23 @@ class _Monitor:
                 self._status("正在复查网络", "checking")
                 self.logger.debug("本轮探测无结论，2 秒后复查：%s", status.error)
                 return 2
-            if status.unreachable_ssid:
+            warning = self.wifi.route_warning if self.wifi else ""
+            if "IPv4 转发" in status.error:
+                self._status("请检查 TUN 与网卡 IPv4 转发，已跳过冲突请求", "error")
+            elif warning:
+                self._status("校内外均不可达，" + warning, "error")
+            elif status.unreachable_ssid:
                 self._status("校内外均不可达，正在复查校园 Wi-Fi", "error")
             elif "DNS 解析失败" in status.error:
                 self._status("DNS 解析失败，正在复查网络", "error")
             else:
                 self._status("网络状态未知，稍后重试", "error")
-            self._report("暂时无法判断：" + status.error, logging.WARNING)
+            detail = warning + "。" if warning else ""
+            self._report(detail + "暂时无法判断：" + status.error, logging.WARNING)
             # Passive network checks may recover without a new WLAN event.
             # Keep their cadence separate from failed credential submissions.
+            if status.unreachable_ssid and self.loss_since is not None and now - self.loss_since < 90:
+                return min(self.interval, 5)
             return min(self.interval, 15, 5 * (self.inconclusive - 1))
 
         self.inconclusive = 0
@@ -386,6 +483,8 @@ class _Monitor:
         return self._login(status, requested)
 
     def step(self, events, stop_event, timed):
+        self.online_link = None
+        self.outage_ssid = None
         try:
             delay = self._check(events, stop_event)
             if timed and not self.timer_reported and delay > 0:
@@ -394,6 +493,9 @@ class _Monitor:
                 self.timer_reported = True
             return delay
         except Exception as error:
+            self.online_link = self.outage_ssid = None
+            if self.roaming:
+                self.roaming.clear_fault()
             if self.wifi:
                 self.wifi.reset()
             delay = self._backoff()
@@ -417,14 +519,23 @@ def run_watch(
     notify: Callable[[str, str], None] = notify_manual_login,
     events: Optional[NetworkEvents] = None,
     tray: Optional[TrayIcon] = None,
+    roaming: Optional[WifiRoaming] = None,
 ) -> int:
-    monitor = _Monitor(config, logger, client, notify, tray)
+    monitor = _Monitor(config, logger, client, notify, tray, roaming, wait)
     timed = False
     while stop_event is None or not stop_event.is_set():
+        generation = getattr(events, "generation", None)
         delay = monitor.step(events, stop_event, timed)
         if stop_event is not None and stop_event.is_set():
             break
-        interrupted = wait(delay)
+        if roaming is not None:
+            wifi = monitor.link if monitor.outage_ssid else monitor.online_link
+            interrupted = roaming.wait_online(
+                wifi, delay, wait, stop_event, outage_ssid=monitor.outage_ssid,
+                changed=lambda: generation != getattr(events, "generation", None),
+            )
+        else:
+            interrupted = wait(delay)
         timed = delay > 0 and not interrupted
         if interrupted and (stop_event is None or not stop_event.is_set()):
             monitor.wake()
@@ -447,7 +558,7 @@ def _process_age_seconds() -> Optional[float]:
     return max(0.0, time.time() - (ticks / 10_000_000 - 11_644_473_600))
 
 
-def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
+def _watch(config: Dict[str, Any], logger: logging.Logger, path: Optional[Path] = None) -> int:
     instance = SingleInstance()
     if not instance.acquire():
         logger.info("校园网监控已经在运行，本次启动直接退出")
@@ -457,15 +568,39 @@ def _watch(config: Dict[str, Any], logger: logging.Logger) -> int:
         stop_signal.reset()
         password = get_password(config)
         client = EPortalClient(config, password, logger)
-        with NetworkEvents(logger) as events, TrayIcon(logger, events.request_reconnect, _log_file(config)) as tray:
+        client.stop_requested = stop_signal.is_set
+        disable_requested = False
+
+        def request_stop(disable):
+            nonlocal disable_requested
+            disable_requested = disable_requested or disable
+            stop_signal.set()
+
+        roaming = WifiRoaming(config, path or default_config_path(), logger)
+        with NetworkEvents(logger) as events, TrayIcon(
+                logger, events.request_reconnect, _log_file(config), request_stop, roaming) as tray:
+            client.network_generation = lambda: events.generation
             acknowledge_monitor_start()
             age = _process_age_seconds()
             detail = "，进程启动耗时 {:.3f} 秒".format(age) if age is not None else ""
             logger.info("开始监测校园网 v%s，检查间隔 %s 秒%s", __version__, config["check_interval_seconds"], detail)
-            return run_watch(
-                config, logger, client, stop_event=stop_signal, events=events, tray=tray,
+            if roaming.enabled():
+                logger.info("校园 Wi-Fi 弱信号与故障切换已开启")
+            result = run_watch(
+                config, logger, client, stop_event=stop_signal, events=events, tray=tray, roaming=roaming,
                 wait=lambda delay: events.wait(delay, stop_signal),
             )
+        logger.info("监控已停止")
+        if disable_requested:
+            try:
+                stop_monitor(disable=True, from_watch=True)
+                logger.info("已取消开机启动，程序和配置已保留")
+            except (OSError, RuntimeError, ValueError) as error:
+                message = "监控已停止，但取消开机启动失败，请运行停用脚本检查。{}".format(error)
+                logger.error("%s", message)
+                if sys.platform == "win32":
+                    ctypes.windll.user32.MessageBoxW(None, message, "SchoolWeb AutoConnect", 0x30)
+        return result
     finally:
         stop_signal.close()
         instance.close()
@@ -477,6 +612,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     if (args.service is not None or args.choose_service) and args.command != "install":
         print("--service 和 --choose-service 仅用于 install", file=sys.stderr)
         return 2
+    if args.command in ("stop", "disable"):
+        disable = args.command == "disable"
+        try:
+            stop_monitor(disable=disable)
+        except (OSError, RuntimeError, ValueError) as error:
+            print("未能完成操作: {}".format(error), file=sys.stderr)
+            return 1
+        print("监控已停止，已取消开机启动。程序、配置和日志均已保留。" if disable
+              else "监控已停止，开机启动设置保持不变。")
+        return 0
+    if args.command in ("roam-on", "roam-off", "roam-status"):
+        try:
+            config = _load_or_exit(path) if args.command != "roam-off" else {}
+            roaming = WifiRoaming(config, path, logging.getLogger(__name__))
+            if args.command != "roam-status":
+                roaming.set_enabled(args.command == "roam-on")
+            print("校园 Wi-Fi 弱信号与故障切换已" + ("开启" if roaming.enabled() else "关闭"))
+            return 0
+        except (OSError, ValueError) as error:
+            print("操作失败：{}".format(error), file=sys.stderr)
+            return 1
     if args.command == "setup":
         try:
             return _setup(path)
@@ -541,7 +697,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.command == "login":
             return _login(config, logger)
         if args.command == "watch":
-            return _watch(config, logger)
+            return _watch(config, logger, path)
     except (OSError, PortalError, RuntimeError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
